@@ -22,7 +22,8 @@ import {
   PAYABLE_PAYMENT_STATUSES,
   requestStatusColor,
 } from "@/lib/mail-item-detail";
-import { formatServiceNoticeMessage, normalizeBasicPlanServiceNotices } from "@/lib/service-notices";
+import { invalidateRequestRelatedQueries } from "@/lib/request-cache";
+import { scanServiceNotice } from "@/lib/service-notices";
 import { US_STATES } from "@/lib/us-states";
 import {
   addressErrorMessage,
@@ -39,7 +40,7 @@ import {
   isStaffPreparedForward,
   verifyDraftFromForwardForm,
 } from "@/lib/forward-form";
-import { chargeFromForwardDetails, chargeFromRate, chargeRows, SHIPPING_AND_HANDLING_LABEL } from "@/lib/price-display";
+import { chargeFromForwardDetails, chargeFromRate, chargeRows, paymentBreakdownRows, SHIPPING_AND_HANDLING_LABEL } from "@/lib/price-display";
 import { describeForwardStage, labelStatusText, latestForwardRequest } from "@/lib/forward-stage";
 import {
   buildShippingOptions,
@@ -75,6 +76,7 @@ import ScanPaymentCard from "@/components/common/scan-payment-card";
 import { describePickupGroup } from "@/lib/pickup-group";
 import { describePaidForwardProgress, findPaidForwardAwaitingLabel, shouldPollForLabel } from "@/lib/forward-progress";
 import { applyReadyPickup, PICKUP_DIALOG_DESCRIPTION, PICKUP_READY_CONFIRMATION, PICKUP_READY_TITLE } from "@/lib/pickup-ready";
+import AppReviewDemoActions from "@/components/common/app-review-demo-actions";
 import EmptyState from "@/components/common/empty-state";
 import LetterForwardSheet from "@/components/common/letter-forward-sheet";
 import { isPdfMedia, PdfThumbnail, PdfViewer } from "@/components/common/pdf-viewer";
@@ -146,6 +148,9 @@ function ForwardSummaryCard({ request, stageOptions }) {
   const details = request.forwardDetails || {};
   const charge = chargeFromForwardDetails(details);
   const label = labelStatusText(details);
+  // Desglose del backend (paymentBreakdown, contrato HDG §B.3): se usa tal cual.
+  // Sin el (backend anterior), las lineas de siempre.
+  const breakdown = paymentBreakdownRows(request.paymentBreakdown, formatMoneyFromCents);
 
   return (
     <DetailCard className="gap-1.5 p-5">
@@ -154,14 +159,33 @@ function ForwardSummaryCard({ request, stageOptions }) {
       <View className="mt-2 gap-1">
         <SummaryLine label="Requested" value={formatDate(request.createdAt)} />
         <SummaryLine label="Carrier" value={[details.quotedCarrier, details.quotedService].filter(Boolean).join(" · ") || null} />
-        <SummaryLine label={"Quoted " + SHIPPING_AND_HANDLING_LABEL} value={charge.quoted != null ? formatMoneyFromCents(charge.quoted) : null} />
-        <SummaryLine label="Reconfirmed price" value={charge.reconfirmed != null ? formatMoneyFromCents(charge.reconfirmed) : null} />
-        <SummaryLine label="Total charged" value={charge.total != null ? formatMoneyFromCents(charge.total) : null} />
+        {breakdown ? null : (
+          <>
+            <SummaryLine label={"Quoted " + SHIPPING_AND_HANDLING_LABEL} value={charge.quoted != null ? formatMoneyFromCents(charge.quoted) : null} />
+            <SummaryLine label="Reconfirmed price" value={charge.reconfirmed != null ? formatMoneyFromCents(charge.reconfirmed) : null} />
+            <SummaryLine label="Total charged" value={charge.total != null ? formatMoneyFromCents(charge.total) : null} />
+          </>
+        )}
         <SummaryLine label="Payment" value={details.paymentStatus ? formatStatusDisplay(details.paymentStatus) : null} />
         <SummaryLine label="Paid at" value={details.paidAt ? formatDate(details.paidAt) : null} />
         <SummaryLine label="Label" value={label} />
         <SummaryLine label="Tracking" value={details.trackingNumber || null} />
       </View>
+      {breakdown ? (
+        <View className="mt-2 gap-1 rounded-lg border border-border bg-background p-3" accessibilityLabel="Price breakdown">
+          {breakdown.map((row) => (
+            <View
+              key={row.label}
+              className={row.strong ? "mt-1 flex-row items-center justify-between gap-3 border-t border-border pt-2" : "flex-row items-center justify-between gap-3"}
+            >
+              <Text className={row.strong ? "text-sm font-medium text-foreground" : "text-sm text-muted-foreground"}>{row.label}</Text>
+              <Text className={row.strong ? "text-base font-semibold text-foreground" : "text-sm text-foreground"}>
+                {row.text || (row.cents != null ? formatMoneyFromCents(row.cents) : "Pending")}
+              </Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
       {stage.action === "update-payment" ? (
         <Button variant="outline" className="mt-2" onPress={() => router.push("/billing")}>
           Review payment method
@@ -446,7 +470,7 @@ function TrackingApprovalCard({ request, onRefresh }) {
   );
 }
 
-function ActionsCard({ item, mailItemId, availableActions, serviceNotices, supportEmail, onRefresh, onPickupReady }) {
+function ActionsCard({ item, mailItemId, availableActions, scanNotice, supportEmail, onRefresh, onPickupReady }) {
   const [forwardOpen, setForwardOpen] = useState(false);
   // Cada apertura monta la hoja de nuevo (key distinta): empieza siempre por el
   // aviso del recargo y sin lo que se escribio la vez anterior.
@@ -455,10 +479,10 @@ function ActionsCard({ item, mailItemId, availableActions, serviceNotices, suppo
   const [pickupOpen, setPickupOpen] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
   const [rejectOpen, setRejectOpen] = useState(false);
+  const queryClient = useQueryClient();
   const [noticeService, setNoticeService] = useState(null);
 
   const [forwardForm, setForwardForm] = useState(EMPTY_FORWARD);
-  const [pickupWindow, setPickupWindow] = useState("");
   const [forwardQuoteId, setForwardQuoteId] = useState("");
   const [forwardRates, setForwardRates] = useState([]);
   const [selectedRateId, setSelectedRateId] = useState("");
@@ -479,8 +503,11 @@ function ActionsCard({ item, mailItemId, availableActions, serviceNotices, suppo
   const isLetter = item?.type === "LETTER";
   // Cartas y sobres grandes los prepara el centro (lib/forward-form); los paquetes cotiza el cliente.
   const staffPrepared = isStaffPreparedForward(item?.type);
-  // Seguro adicional: ni paquetes ni sobres grandes lo admiten (lib/forwarding-options).
-  const insuranceAllowed = insuranceAvailableFor(item?.type);
+  // Seguro adicional: lo dice capabilities.forwarding.insurance (paquetes y
+  // sobres grandes solo si el backend lo autoriza; lib/forwarding-options).
+  const capabilities = useCapabilities();
+  const insuranceCaps = capabilities.forwarding?.insurance || null;
+  const insuranceAllowed = insuranceAvailableFor(item?.type, insuranceCaps);
 
   // Cada cambio de destino deja atras la cotizacion en curso: su respuesta,
   // si llega despues, es de la direccion anterior.
@@ -609,6 +636,8 @@ function ActionsCard({ item, mailItemId, availableActions, serviceNotices, suppo
       setForwardOpen(false);
       setPickupOpen(false);
       setDiscardOpen(false);
+      // Panel, buzon, avisos y Billing (paginas en curso): lo que cambia con la solicitud.
+      invalidateRequestRelatedQueries(queryClient);
       await onRefresh?.();
     },
     onError: (error) => {
@@ -713,10 +742,10 @@ function ActionsCard({ item, mailItemId, availableActions, serviceNotices, suppo
     createRequest.isPending || rejectAssignment.isPending || quoteRates.isPending || selectRate.isPending;
 
   // Lo que dice el backend para esta pieza; las capacidades del centro solo pueden quitar.
-  const capabilities = useCapabilities();
   const actions = itemActions(availableActions, capabilities);
   const active = availableActions?.activeRequests || {};
-  const activeNotice = noticeService ? serviceNotices[noticeService] : null;
+  // Solo hay aviso para el escaneo (lib/service-notices: plan, beneficio y uso del backend).
+  const activeNotice = noticeService === "scan" ? scanNotice : null;
 
   const forwardFieldsFilled =
     forwardForm.recipient && forwardForm.address1 && forwardForm.city && forwardForm.state && forwardForm.zip && forwardForm.phone;
@@ -728,7 +757,9 @@ function ActionsCard({ item, mailItemId, availableActions, serviceNotices, suppo
 
   const submitPickup = () => {
     if (!actions.canRequestPickup) return;
-    createRequest.mutate({ type: "PICKUP", payload: { pickupWindow: pickupWindow || undefined } });
+    // Sin ventana horaria: la recogida se pide directamente (el campo es
+    // opcional en el backend y la app ya no lo envia).
+    createRequest.mutate({ type: "PICKUP", payload: {} });
   };
 
   const submitDiscard = () => {
@@ -743,7 +774,7 @@ function ActionsCard({ item, mailItemId, availableActions, serviceNotices, suppo
       return false;
     }
 
-    const problem = shippingOptionsProblem({ itemType: item?.type, ...forwardForm });
+    const problem = shippingOptionsProblem({ itemType: item?.type, ...forwardForm, insurance: insuranceCaps });
     if (problem) {
       Alert.alert(problem.code === "INSURED_VALUE_INVALID" ? "Check the declared value" : "Insurance unavailable", problem.message);
       return false;
@@ -753,7 +784,7 @@ function ActionsCard({ item, mailItemId, availableActions, serviceNotices, suppo
   };
 
   /** Exactamente lo elegido por el cliente (lib/forwarding-options). */
-  const currentShippingOptions = () => buildShippingOptions({ itemType: item?.type, ...forwardForm });
+  const currentShippingOptions = () => buildShippingOptions({ itemType: item?.type, ...forwardForm, insurance: insuranceCaps });
 
   const getRates = () => {
     if (!forwardFormIsValid()) return;
@@ -890,7 +921,7 @@ function ActionsCard({ item, mailItemId, availableActions, serviceNotices, suppo
           visible={Boolean(noticeService)}
           onClose={() => setNoticeService(null)}
           title={activeNotice?.title}
-          description={activeNotice ? formatServiceNoticeMessage(activeNotice) : undefined}
+          description={activeNotice?.message}
           footer={
             <>
               <Button
@@ -908,9 +939,21 @@ function ActionsCard({ item, mailItemId, availableActions, serviceNotices, suppo
             </>
           }
         >
-          <Notice tone="amber">
-            Your request will be reviewed, and any applicable charge will be shown before the service is completed.
-          </Notice>
+          {activeNotice?.details?.length ? (
+            <View className="gap-1 rounded-lg border border-border bg-muted p-3">
+              {activeNotice.details.map((line) => (
+                <Text key={line} className="text-sm text-foreground">
+                  {line}
+                </Text>
+              ))}
+            </View>
+          ) : null}
+          {/* Solo con el aviso de cargo de Basic que el backend dice que aplica. */}
+          {activeNotice?.chargeNotice ? (
+            <Notice tone="amber">
+              Your request will be reviewed, and any applicable charge will be shown before the service is completed.
+            </Notice>
+          ) : null}
         </Modal>
 
         <Modal
@@ -1242,9 +1285,6 @@ function ActionsCard({ item, mailItemId, availableActions, serviceNotices, suppo
           }
         >
           <Notice tone="emerald">{PICKUP_DIALOG_DESCRIPTION}</Notice>
-          <Field label="Pickup window (optional)">
-            <Input placeholder="e.g. 9:00-11:00" value={pickupWindow} onChangeText={setPickupWindow} />
-          </Field>
         </Modal>
 
         <Modal
@@ -1324,6 +1364,14 @@ export default function MailItemDetailScreen() {
       return response.data || {};
     },
     staleTime: 5 * 60_000,
+  });
+
+  // Plan, beneficio de escaneo y paginas del ciclo: la misma consulta que Billing
+  // (misma key), para que el aviso de escaneo y Billing digan lo mismo.
+  const billingUsageQuery = useQuery({
+    queryKey: ["client-billing-usage"],
+    queryFn: async () => (await api.get("/client/billing/usage")).data,
+    staleTime: 60_000,
   });
 
   const mailbox = query.data?.mailbox || "";
@@ -1431,6 +1479,7 @@ export default function MailItemDetailScreen() {
   const forwardStageOptions = {
     staffPrepared: isStaffPreparedForward(item?.type),
     staffCharge: latestForward && latestForward.id === payableForwardRequest?.id ? staffCharge.decision : null,
+    centerCharges: forwardPaymentMode(screenCapabilities) === FORWARD_PAYMENT_ZOHO_HOSTED,
   };
 
   const lastAction = timeline.length > 0 ? timeline[timeline.length - 1] : null;
@@ -1499,7 +1548,7 @@ export default function MailItemDetailScreen() {
     time: formatEventTime(event.at),
   }));
   const photoUrl = primaryPhoto?.signedUrl || primaryPhoto?.url;
-  const serviceNotices = normalizeBasicPlanServiceNotices(serviceNoticesQuery.data?.basicPlanServiceNotices);
+  const scanNotice = scanServiceNotice({ notices: serviceNoticesQuery.data, usage: billingUsageQuery.data });
   const supportEmail = serviceNoticesQuery.data?.supportEmail || "";
 
   return (
@@ -1592,12 +1641,23 @@ export default function MailItemDetailScreen() {
             item={item}
             mailItemId={item.id}
             availableActions={availableActions}
-            serviceNotices={serviceNotices}
+            scanNotice={scanNotice}
             supportEmail={supportEmail}
             onRefresh={() => query.refetch()}
             onPickupReady={(data) => queryClient.setQueryData(["client-mail-item", id], (previous) => applyReadyPickup(previous, data))}
           />
         ) : null}
+
+        {/* Pasos simulados de App Review: solo los que el backend autoriza para
+            esta pieza y sus solicitudes (components/common/app-review-demo-actions). */}
+        <AppReviewDemoActions
+          item={item}
+          availableActions={availableActions}
+          serviceRequests={serviceRequests}
+          demoActive={screenCapabilities.demo?.active === true}
+          notice={screenCapabilities.demo?.notice || null}
+          onRefresh={() => query.refetch()}
+        />
 
         {/* Solo si el rechazo es lo ultimo que paso: si el cliente ya volvio a
             pedirlo, ensenar el rechazo viejo confunde sobre el estado actual. */}
@@ -1733,12 +1793,6 @@ export default function MailItemDetailScreen() {
                       <Badge variant="outline" className={"mt-1.5 " + requestColor.container} labelClassName={requestColor.label}>
                         {formatStatusDisplay(event.sr.status)}
                       </Badge>
-                    ) : null}
-
-                    {event.sr?.type === "PICKUP" && hasDisplayValue(event.sr.pickupDetails?.pickupWindow) ? (
-                      <TimelineDetails>
-                        <TimelineDetailLine>Pickup Window: {event.sr.pickupDetails.pickupWindow}</TimelineDetailLine>
-                      </TimelineDetails>
                     ) : null}
 
                     {event.sr?.type === "FORWARD" && event.sr.forwardDetails ? (

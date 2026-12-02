@@ -122,6 +122,9 @@ test("paquetes: el seguro adicional no se pide nunca, y se dice por que", () => 
   assert.equal(insuranceAvailableFor("PACKAGE"), false);
   assert.equal(insuranceAvailableFor("LARGE_ENVELOPE"), false);
   assert.equal(insuranceAvailableFor("LETTER"), true);
+  // Clientes reales con el backend nuevo: parcels false (pendiente de Pitney Bowes).
+  assert.equal(insuranceAvailableFor("PACKAGE", { letters: true, parcels: false }), false);
+  assert.equal(insuranceAvailableFor("LARGE_ENVELOPE", { letters: true, parcels: false }), false);
 
   const problem = shippingOptionsProblem({ itemType: "PACKAGE", trackingRequested: true, insuranceRequested: true, insuredValue: "300" });
   assert.equal(problem.code, "INSURANCE_NOT_AVAILABLE_FOR_PACKAGES");
@@ -133,7 +136,7 @@ test("paquetes: el seguro adicional no se pide nunca, y se dice por que", () => 
   );
 
   const source = detail();
-  assert.ok(source.includes("const insuranceAllowed = insuranceAvailableFor(item?.type);"));
+  assert.ok(source.includes("const insuranceAllowed = insuranceAvailableFor(item?.type, insuranceCaps);"));
   assert.ok(/description=\{insuranceUnavailableMessage\(item\?\.type\)\}\s*value=\{false\}\s*disabled/.test(source));
   assert.equal(PACKAGE_INSURANCE_UNAVAILABLE_MESSAGE, "Additional insurance is not available for packages yet.");
 });

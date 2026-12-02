@@ -6,7 +6,9 @@ import {
   canShowUploadForm,
   canStartPicker,
   handleSubmitError,
+  isInReview,
   resolveUspsView,
+  submittedDocuments,
 } from "../src/lib/usps-compliance-state.js";
 
 /** La forma real de GET /client/usps-compliance. */
@@ -52,9 +54,40 @@ test("2b. un aprobado nunca permite subir aunque uploadsAllowed llegue en true",
   assert.equal(canShowUploadForm(view), false);
 });
 
-test("2c. en revision con permiso si se muestra el formulario", () => {
-  const view = resolveUspsView(response({ status: "SUBMITTED", uploadsAllowed: true, additionalDocumentsRequired: false }));
-  assert.equal(canShowUploadForm(view), true);
+test("2c. en revision no se monta el formulario aunque el backend lo permita (no se invita a reenviar)", () => {
+  for (const status of ["SUBMITTED", "UNDER_REVIEW"]) {
+    const view = resolveUspsView(response({ status, uploadsAllowed: true, additionalDocumentsRequired: false }));
+    assert.equal(isInReview(view), true, status);
+    assert.equal(canShowUploadForm(view), false, status);
+    assert.equal(canStartPicker(view), false, status);
+  }
+});
+
+test("2d. rechazado y caducado (renovacion) si permiten volver a enviar", () => {
+  for (const status of ["REJECTED", "EXPIRED", "NOT_SUBMITTED"]) {
+    const view = resolveUspsView(response({ status, uploadsAllowed: true, additionalDocumentsRequired: true }));
+    assert.equal(canShowUploadForm(view), true, status);
+  }
+});
+
+test("2e. documentos enviados: los del backend, con su tipo", () => {
+  const docs = submittedDocuments({
+    record: {
+      photoIdType: "Passport",
+      addressIdType: "Lease",
+      documents: [
+        { id: "USPS Form 1583", label: "USPS Form 1583", fileName: "form.pdf" },
+        { id: "Government photo ID", label: "Government photo ID", fileName: "id.jpg" },
+        { id: "Address verification ID", label: "Address verification ID", fileName: "lease.pdf" },
+      ],
+    },
+  });
+  assert.deepEqual(docs.map((d) => [d.label, d.fileName, d.type]), [
+    ["USPS Form 1583", "form.pdf", null],
+    ["Government photo ID", "id.jpg", "Passport"],
+    ["Address verification ID", "lease.pdf", "Lease"],
+  ]);
+  assert.deepEqual(submittedDocuments({ record: null }), []);
 });
 
 test("3. APPROVED no permite abrir la camara", () => {

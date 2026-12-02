@@ -141,8 +141,11 @@ test("app: los mismos textos que la web, sin esperar a que el centro apruebe nad
   assert.match(screen, /onPickupReady=\{\(data\) => queryClient\.setQueryData\(\["client-mail-item", id\], \(previous\) => applyReadyPickup\(previous, data\)\)\}/);
   assert.match(screen, /Alert\.alert\(PICKUP_READY_TITLE, PICKUP_READY_CONFIRMATION\)/);
   assert.doesNotMatch(screen, /Schedule Pickup/);
-  // El campo opcional de la ventana horaria se queda como estaba.
-  assert.match(screen, /Pickup window \(optional\)/);
+  // Sin ventana horaria: la recogida se pide directamente con Submit, sin campo
+  // ni propiedad en el cuerpo (pickupWindow es opcional en el backend).
+  assert.doesNotMatch(screen, /Pickup window/i);
+  assert.doesNotMatch(screen, /pickupWindow/);
+  assert.match(screen, /createRequest\.mutate\(\{ type: "PICKUP", payload: \{\} \}\)/);
 });
 
 // --- aviso de pago del franqueo ---------------------------------------------

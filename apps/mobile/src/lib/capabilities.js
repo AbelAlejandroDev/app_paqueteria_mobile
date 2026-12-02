@@ -90,6 +90,24 @@ function pickForwarding(forwarding) {
     methods: Array.isArray(f.methods) ? f.methods.filter((m) => typeof m === "string") : [],
     returnDetection: f.returnDetection === "PAYMENT_STATUS_POLL" ? "PAYMENT_STATUS_POLL" : null,
     paymentStatusMinPollSeconds: Number.isFinite(minPoll) && minPoll > 0 ? minPoll : null,
+    insurance: pickInsurance(f.insurance),
+  };
+}
+
+/**
+ * `forwarding.insurance` (contrato HDG §B.2): que tipos admiten seguro adicional.
+ * `parcels` (paquetes y sobres grandes) es false para los clientes reales hasta
+ * validarlo con Pitney Bowes; solo la cuenta demo lo recibe a true. Sin el
+ * campo (backend anterior): null, y se sigue la regla de siempre (solo cartas).
+ */
+export function pickInsurance(insurance) {
+  if (!insurance || typeof insurance !== "object") return null;
+  const amount = (value) => (Number.isSafeInteger(value) && value > 0 ? value : null);
+  return {
+    letters: triState(insurance.letters),
+    parcels: triState(insurance.parcels),
+    minInsuredValueCents: amount(insurance.minInsuredValueCents),
+    maxInsuredValueCents: amount(insurance.maxInsuredValueCents),
   };
 }
 
@@ -124,21 +142,21 @@ function pickLegal(legal) {
 }
 
 /**
- * `demo` (backend bc38c9b/45569af, docs/mobile/app-review-demo.md): solo la
- * cuenta de App Review lo recibe, `{ active: true, payments: "SIMULATED",
- * labels: "SAMPLE_PDF", notice }`. La app no decide quien es demo ni cambia
- * ningun flujo por ello: solo enseña el aviso del servidor. Sin `active: true`
- * o sin texto, null (cualquier otro cliente).
+ * `demo` de GET /client/capabilities (contrato HDG §0.2): solo la cuenta de App
+ * Review lo recibe, con `active: true`. Esa es la señal de autorizacion del
+ * backend; `notice` es solo informativo (si falta o esta vacio, no se enseña
+ * aviso, pero la cuenta sigue siendo demo). La app no decide quien es demo, y
+ * cada accion simulada sigue necesitando la autorizacion del backend para ese
+ * objeto (lib/app-review-demo). Sin `active: true`: null (cualquier otro cliente).
  */
 export function pickDemo(demo) {
   if (!demo || typeof demo !== "object" || demo.active !== true) return null;
   const notice = typeof demo.notice === "string" ? demo.notice.trim() : "";
-  if (!notice) return null;
   return {
     active: true,
     payments: typeof demo.payments === "string" ? demo.payments : null,
     labels: typeof demo.labels === "string" ? demo.labels : null,
-    notice,
+    notice: notice || null,
   };
 }
 

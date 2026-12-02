@@ -312,3 +312,36 @@ export function collectPendingReason(data) {
   const reason = text(data.reason) || text(data.autoCharge?.reason) || text(data.code);
   return COLLECT_PENDING_REASONS.includes(reason) ? reason : null;
 }
+
+/**
+ * Lo que la hoja de "Forward Letter" dice sobre el cobro, segun la
+ * autorizacion REAL del backend (describeConsent).
+ *
+ * En HDG el centro pesa y prepara la carta y, con la autorizacion vigente,
+ * intenta el cobro de la tarjeta guardada hasta el maximo autorizado (backend
+ * lib/forwardingAutoChargeConsent). Sin autorizacion (o en The Worx), el
+ * cliente revisa y paga el total en la app. Decir siempre "you will see the
+ * complete total before you pay" era falso con la autorizacion vigente.
+ *
+ * @param {ReturnType<typeof describeConsent> | null} consent
+ */
+export function letterChargeExplanation(consent, { authorizationAvailable = false } = {}) {
+  const base = "The final shipping cost will be calculated once our staff weighs and prepares your shipment.";
+  if (consent?.valid === true && consent.effectiveMaxLabel) {
+    return (
+      base +
+      " With the payment authorization you gave, we will charge your saved payment method up to " +
+      consent.effectiveMaxLabel +
+      " per shipment and notify you. Nothing is charged at this time."
+    );
+  }
+  // Centro con cobro automatico (HDG) y sin autorizacion vigente: el texto del contrato §B.4.
+  if (authorizationAvailable) {
+    return (
+      base +
+      " If you authorize automatic forwarding payments, we will charge your saved payment method within that limit; otherwise you will pay the total in the app before it ships. Nothing is charged at this time."
+    );
+  }
+  // Sin cobro automatico en el centro (The Worx): como siempre.
+  return base + " Nothing is charged at this time: you will see the complete total before you pay.";
+}

@@ -23,3 +23,13 @@ export async function clearPrivateFiles({ deletePdfDirectory, clearImageDiskCach
   ]);
   return results.map((result) => result.status);
 }
+
+/**
+ * Si unos bytes son un PDF (empiezan por "%PDF-"). Los PDF que se piden a la
+ * API con la sesion se comprueban antes de guardarlos: un error en JSON o una
+ * pagina HTML no se deja en la cache como si fuera el documento.
+ */
+export function looksLikePdf(bytes) {
+  if (!bytes || typeof bytes.length !== "number" || bytes.length < 5) return false;
+  return bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d;
+}

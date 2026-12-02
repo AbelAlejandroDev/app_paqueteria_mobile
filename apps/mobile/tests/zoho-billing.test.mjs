@@ -113,11 +113,13 @@ test("errores de Zoho con mensajes para el cliente, nunca el texto tecnico", () 
 test("Facturacion de Zoho: datos de billing/payment, acciones de las capacidades, navegador del sistema", () => {
   const billing = read("src/app/(client)/billing.jsx");
   const tab = billing.slice(billing.indexOf("function ZohoPaymentTab("), billing.indexOf("function PaymentTab("));
-  assert.match(tab, /const actions = zohoBillingActions\(capabilities\);/);
-  assert.match(tab, /actions\.updateCard && cards\.length/);
+  // Clientes reales: las acciones de las capacidades. Cuenta demo (zoho.demo): las del backend, simuladas.
+  assert.match(tab, /: zohoBillingActions\(capabilities\);/);
+  assert.match(tab, /!demo && actions\.updateCard && cards\.length/);
   assert.match(tab, /actions\.addPaymentMethod/);
   assert.match(tab, /canPay=\{canPayZohoInvoice\(invoice, actions\)\}/);
-  assert.match(billing, /const url = zohoPageUrl\(\(await api\.post\(path\)\)\.data\);/);
+  assert.match(billing, /const data = \(await api\.post\(path\)\)\.data;/);
+  assert.match(billing, /const url = zohoPageUrl\(data\);/);
   assert.match(billing, /await WebBrowser\.openBrowserAsync\(url\);/);
   assert.doesNotMatch(tab, /WebView/);
   // Al volver se relee lo de Zoho (la vuelta no confirma nada).

@@ -6,7 +6,8 @@ import { AlertCircle, ChevronRight, ScanLine, Trash2, Truck } from "lucide-react
 import { api } from "@/lib/api";
 import { formatErrorMessage } from "@/lib/utils";
 import { bulkActionSummary, bulkRequestBody } from "@/lib/mail-selection";
-import { formatServiceNoticeMessage, normalizeBasicPlanServiceNotices } from "@/lib/service-notices";
+import { invalidateRequestRelatedQueries } from "@/lib/request-cache";
+import { scanServiceNotice } from "@/lib/service-notices";
 import { Button } from "@/components/ui/button";
 import { Modal, Notice } from "@/components/ui/modal";
 
@@ -111,9 +112,16 @@ export default function BulkRequestSheet({ visible, onClose, selectedItems, onFo
     queryFn: async () => (await api.get("/client/service-notices")).data,
     enabled: visible,
   });
-  // El aviso de precio del escaneo es del plan Basic; a un Premium no le toca.
-  const isPremium = noticesQuery.data?.servicePlan === "PREMIUM";
-  const scanNotice = normalizeBasicPlanServiceNotices(noticesQuery.data?.basicPlanServiceNotices).scan;
+  // Plan, beneficio y paginas del ciclo: la misma consulta que Billing.
+  const usageQuery = useQuery({
+    queryKey: ["client-billing-usage"],
+    queryFn: async () => (await api.get("/client/billing/usage")).data,
+    enabled: visible,
+    staleTime: 60_000,
+  });
+  // El aviso del escaneo sale del backend (lib/service-notices): nunca los
+  // precios de otro plan ni de otra organizacion.
+  const scanNotice = scanServiceNotice({ notices: noticesQuery.data, usage: usageQuery.data });
 
   const request = useMutation({
     mutationFn: async (action) =>
@@ -127,6 +135,7 @@ export default function BulkRequestSheet({ visible, onClose, selectedItems, onFo
           : "Your center will scan " + plural(count, "item") + "."
       );
       onClose();
+      invalidateRequestRelatedQueries(queryClient);
       await onCompleted?.();
     },
     onError: (error) => {
@@ -232,7 +241,7 @@ export default function BulkRequestSheet({ visible, onClose, selectedItems, onFo
               loading={request.isPending}
               onPress={() => request.mutate(step)}
             >
-              {discard ? "Discard " + plural(count, "item") : !isPremium ? scanNotice.confirmLabel : "Request scan"}
+              {discard ? "Discard " + plural(count, "item") : scanNotice.confirmLabel}
             </Button>
             <Button variant="outline" disabled={request.isPending} onPress={() => setStep("menu")}>
               Back
@@ -240,9 +249,9 @@ export default function BulkRequestSheet({ visible, onClose, selectedItems, onFo
           </>
         }
       >
-        {step === "SCAN" && !isPremium ? (
-          <Notice tone="amber">
-            {scanNotice.title}: {formatServiceNoticeMessage(scanNotice)}
+        {step === "SCAN" ? (
+          <Notice tone={scanNotice.chargeNotice ? "amber" : "sky"}>
+            {[scanNotice.message, ...scanNotice.details].filter(Boolean).join("\n")}
           </Notice>
         ) : null}
         {discard ? (

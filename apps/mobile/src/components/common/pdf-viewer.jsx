@@ -7,10 +7,11 @@ import { useQuery } from "@tanstack/react-query";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Download, FileText, X } from "lucide-react-native";
 
+import { api } from "@/lib/api";
 import { brand } from "@/lib/brand";
 import { buildPdfHtml, isAllowedPdfViewerNavigation, PDF_VIEWER_ORIGIN } from "@/lib/pdf-html";
 import { PDFJS_LIBRARY_BASE64, PDFJS_WORKER_BASE64 } from "@/vendor/pdfjs/pdfjs-4.10.38";
-import { PDF_CACHE_DIRECTORY } from "@/lib/private-files";
+import { looksLikePdf, PDF_CACHE_DIRECTORY } from "@/lib/private-files";
 
 /**
  * PDFs del item (los escaneos) vistos dentro de la app.
@@ -34,14 +35,20 @@ export function isPdfMedia(media) {
 /**
  * Baja el PDF a la cache una vez por archivo. La URL firmada cambia en cada
  * recarga del item, pero el archivo es el mismo: por eso la clave es el id.
+ *
+ * `apiPath` (en vez de URL firmada): un PDF que la API sirve solo con la sesion
+ * (facturas y documentos de muestra de la cuenta demo). Se pide con el cliente
+ * de la API, que pone el Bearer y renueva la sesion si hace falta; el token
+ * nunca va en una URL.
  */
 function usePdfFile(media) {
-  const url = media?.signedUrl || media?.url || "";
-  const id = String(media?.id || url).replace(/[^a-zA-Z0-9_-]/g, "_").slice(-80);
+  const apiPath = media?.apiPath || "";
+  const url = apiPath ? "" : media?.signedUrl || media?.url || "";
+  const id = String(media?.id || apiPath || url).replace(/[^a-zA-Z0-9_-]/g, "_").slice(-80);
 
   return useQuery({
     queryKey: ["pdf-file", id],
-    enabled: Boolean(url),
+    enabled: Boolean(url || apiPath),
     staleTime: Infinity,
     gcTime: 30 * 60_000,
     retry: 1,
@@ -56,7 +63,17 @@ function usePdfFile(media) {
         // nombre definitivo se reutilizaria roto en cada apertura.
         const partial = new File(directory, id + ".part");
         try {
-          await File.downloadFileAsync(url, partial, { idempotent: true });
+          if (apiPath) {
+            // Bearer en la cabecera (interceptor de la API), nunca en la URL; un
+            // 401 renueva la sesion y repite una vez. Solo se guarda si es un PDF.
+            const response = await api.get(apiPath, { responseType: "arraybuffer", headers: { Accept: "application/pdf" } });
+            const bytes = new Uint8Array(response.data);
+            if (!looksLikePdf(bytes)) throw new Error("NOT_A_PDF");
+            partial.create({ overwrite: true });
+            partial.write(bytes);
+          } else {
+            await File.downloadFileAsync(url, partial, { idempotent: true });
+          }
           await partial.move(file);
         } catch (error) {
           if (partial.exists) partial.delete();

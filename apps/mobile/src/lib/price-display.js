@@ -97,3 +97,38 @@ export function chargeRows(charge) {
   rows.push({ label: TOTAL_LABEL, cents: charge?.total ?? null, strong: true });
   return rows;
 }
+
+export const INSURANCE_LABEL = "Insurance";
+export const PAID_LABEL = "Paid";
+
+/**
+ * `paymentBreakdown` de una solicitud de reenvio (GET /client/mail-items/:id,
+ * contrato HDG §B.3). Es la fuente del desglose: la app no recalcula nada ni
+ * suma la Mail Forwarding Fee por su cuenta.
+ *   Shipping & Handling  shippingAndHandlingCents (con el seguro dentro, si lo hay)
+ *   Mail Forwarding Fee  mailForwardingFeeCents, solo si > 0
+ *   Insurance            "Included" con el valor declarado, si se pidio
+ *   Total                totalCents (null mientras no hay precio)
+ *   Paid                 paidCents, solo con el pago hecho
+ * null si la respuesta no lo trae (backend anterior): se usa lo de siempre.
+ *
+ * @returns {{ label: string, cents?: number|null, text?: string, strong?: boolean }[] | null}
+ */
+export function paymentBreakdownRows(breakdown, formatMoney) {
+  if (!breakdown || typeof breakdown !== "object") return null;
+  const rows = [{ label: SHIPPING_AND_HANDLING_LABEL, cents: cents(breakdown.shippingAndHandlingCents) }];
+  const fee = cents(breakdown.mailForwardingFeeCents);
+  if (fee !== null && fee > 0) rows.push({ label: MAIL_FORWARDING_FEE_LABEL, cents: fee });
+  const insurance = breakdown.insurance;
+  if (insurance?.requested === true) {
+    const value = cents(insurance.insuredValueCents);
+    rows.push({
+      label: INSURANCE_LABEL,
+      text: value !== null && typeof formatMoney === "function" ? "Included (declared value " + formatMoney(value) + ")" : "Included",
+    });
+  }
+  rows.push({ label: TOTAL_LABEL, cents: cents(breakdown.totalCents), strong: true });
+  const paid = cents(breakdown.paidCents);
+  if (String(breakdown.status || "") === "PAID" && paid !== null && paid > 0) rows.push({ label: PAID_LABEL, cents: paid });
+  return rows;
+}

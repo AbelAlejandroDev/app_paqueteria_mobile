@@ -13,9 +13,10 @@
  *   - Cartas: Insurance ON con Tracking OFF es valido; el backend ofrece los
  *     servicios que admiten el seguro. Un backend anterior (V1) lo rechaza con
  *     422 INSURANCE_REQUIRES_TRACKED_SERVICE, que se explica.
- *   - Paquetes y sobres grandes (LARGE_ENVELOPE, parcelType FLAT): el seguro
- *     adicional no se contrata, asi que la casilla esta deshabilitada y nunca se
- *     pide; si llega el 422 INSURANCE_NOT_AVAILABLE_FOR_PACKAGES, su texto.
+ *   - Paquetes y sobres grandes (LARGE_ENVELOPE, parcelType FLAT): solo si
+ *     `capabilities.forwarding.insurance.parcels` es true (hoy, solo la cuenta
+ *     demo). Si no, la casilla esta deshabilitada y nunca se pide; si llega el
+ *     422 INSURANCE_NOT_AVAILABLE_FOR_PACKAGES, su texto.
  *   - Seguro: una tarifa se elige y se paga solo si trae `Ins` exactamente
  *     cuando se pidio y por el valor declarado (nada de pagar un extra que no va).
  *   - "Tracking included" e "Insured" se enseñan solo si la tarifa lo trae:
@@ -81,12 +82,19 @@ export const QUOTE_STALE_MESSAGE = "These rates are no longer valid. Get new rat
 const normalizedType = (itemType) => String(itemType || "").trim().toUpperCase();
 
 /**
- * Si la pantalla de cotizacion puede pedir seguro adicional para este tipo.
- * Solo cartas (que lo piden en su formulario, letterForward); ni paquetes ni
- * sobres grandes.
+ * Si se puede pedir seguro adicional para este tipo de pieza.
+ *
+ * Lo dice `capabilities.forwarding.insurance` (lib/capabilities, contrato HDG
+ * §B.2): `letters` para cartas y `parcels` para paquetes y sobres grandes. El
+ * de paquetes esta en false para los clientes reales hasta validarlo con Pitney
+ * Bowes (solo la cuenta demo lo recibe a true): la app no lo enciende por su
+ * cuenta. Sin el campo (backend anterior), la regla de siempre: solo cartas.
  */
-export function insuranceAvailableFor(itemType) {
-  return normalizedType(itemType) === "LETTER";
+export function insuranceAvailableFor(itemType, insurance = null) {
+  const type = normalizedType(itemType);
+  if (type === "LETTER") return insurance?.letters !== false;
+  if (type === "PACKAGE" || type === "LARGE_ENVELOPE") return insurance?.parcels === true;
+  return false;
 }
 
 /** El texto de la casilla deshabilitada segun el tipo de pieza. */
@@ -122,11 +130,11 @@ export function insuredValueProblem(text) {
 /**
  * Por que estas opciones no se pueden pedir, o null. Lo comprueba antes de
  * tocar la red; el backend lo vuelve a comprobar.
- * @param {{ itemType?: string, letterForward?: boolean, trackingRequested?: boolean, insuranceRequested?: boolean, insuredValue?: string }} options
+ * @param {{ itemType?: string, letterForward?: boolean, trackingRequested?: boolean, insuranceRequested?: boolean, insuredValue?: string, insurance?: object|null }} options
  */
-export function shippingOptionsProblem({ itemType, letterForward = false, insuranceRequested = false, insuredValue = "" } = {}) {
+export function shippingOptionsProblem({ itemType, letterForward = false, insuranceRequested = false, insuredValue = "", insurance = null } = {}) {
   if (!insuranceRequested) return null;
-  if (!letterForward && !insuranceAvailableFor(itemType)) {
+  if (!letterForward && !insuranceAvailableFor(itemType, insurance)) {
     return { code: "INSURANCE_NOT_AVAILABLE_FOR_PACKAGES", message: insuranceUnavailableMessage(itemType) };
   }
   // V2: una carta con seguro y sin Tracking se pide; lo que se puede ofrecer lo decide el backend.
@@ -138,13 +146,13 @@ export function shippingOptionsProblem({ itemType, letterForward = false, insura
  * Lo que viaja como `shippingOptions`: exactamente lo elegido. Sin seguro no
  * va `insuredValueCents`; con un tipo sin seguro, el seguro va apagado.
  */
-export function buildShippingOptions({ itemType, letterForward = false, trackingRequested = false, insuranceRequested = false, insuredValue = "" } = {}) {
-  const insurance = Boolean(insuranceRequested) && (letterForward || insuranceAvailableFor(itemType));
-  const insuredValueCents = insurance ? parseInsuredValueCents(insuredValue) : null;
+export function buildShippingOptions({ itemType, letterForward = false, trackingRequested = false, insuranceRequested = false, insuredValue = "", insurance = null } = {}) {
+  const insured = Boolean(insuranceRequested) && (letterForward || insuranceAvailableFor(itemType, insurance));
+  const insuredValueCents = insured ? parseInsuredValueCents(insuredValue) : null;
   return {
     trackingRequested: Boolean(trackingRequested),
-    insuranceRequested: insurance,
-    ...(insurance && insuredValueCents ? { insuredValueCents } : {}),
+    insuranceRequested: insured,
+    ...(insured && insuredValueCents ? { insuredValueCents } : {}),
   };
 }
 

@@ -114,12 +114,14 @@ test("submit hdg-production: ficha de HDG y Android en borrador interno", () => 
 
 const DEMO_BODY = { active: true, payments: "SIMULATED", labels: "SAMPLE_PDF", notice: "App Review demo account: payments and shipping labels are simulated." };
 
-test("demo: solo con active true y aviso del servidor; el texto es el del servidor", () => {
+test("demo: la señal es active true; el aviso, si llega, es el del servidor", () => {
   assert.deepEqual(pickDemo(DEMO_BODY), { ...DEMO_BODY });
   assert.equal(pickDemo(null), null);
   assert.equal(pickDemo({ ...DEMO_BODY, active: false }), null);
   assert.equal(pickDemo({ ...DEMO_BODY, active: "true" }), null);
-  assert.equal(pickDemo({ ...DEMO_BODY, notice: "  " }), null);
+  // notice es informativo: sin el, la cuenta sigue siendo demo (la señal es active: true), sin aviso.
+  assert.deepEqual(pickDemo({ ...DEMO_BODY, notice: "  " }), { ...DEMO_BODY, notice: null });
+  assert.deepEqual(pickDemo({ active: true }), { active: true, payments: null, labels: null, notice: null });
 });
 
 test("demo: un cliente normal no lo tiene (campo ausente) y la app no decide nada mas", () => {

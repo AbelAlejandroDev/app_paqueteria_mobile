@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
-import { Alert, RefreshControl, ScrollView, Text, View } from "react-native";
+import { Alert, Pressable, RefreshControl, ScrollView, Text, View } from "react-native";
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import * as Linking from "expo-linking";
 import * as WebBrowser from "expo-web-browser";
@@ -17,6 +17,9 @@ import {
 
 import { useAuth } from "@/context/AuthContext";
 import { api } from "@/lib/api";
+import { apiRelativePath } from "@/lib/app-review-demo";
+import { invalidateRequestRelatedQueries } from "@/lib/request-cache";
+import { pickScanBenefit, scanBenefitDetails } from "@/lib/service-notices";
 import { brand } from "@/lib/brand";
 import {
   BILLING_PAYMENT_QUERY_KEY,
@@ -53,6 +56,7 @@ import { overWhite } from "@/lib/colors";
 import { stripeReturnBody } from "@/lib/stripe-return";
 import { formatErrorMessage } from "@/lib/utils";
 import EmptyState from "@/components/common/empty-state";
+import { PdfViewer } from "@/components/common/pdf-viewer";
 import FeeScheduleView, { FEE_SCHEDULE_QUERY_KEY } from "@/components/common/fee-schedule";
 import { ActionButton, CardHeading, CardSubheading, DetailCard, MailboxChip } from "@/components/common/mail-item-detail-ui";
 import MembershipCancellation from "@/components/common/membership-cancellation";
@@ -200,6 +204,9 @@ function UsageTab({ data, isLoading, isError, error }) {
   const charges = data?.usage?.charges || {};
   const entitlements = data?.entitlements || {};
   const pendingForward = data?.pendingApprovals?.forward || [];
+  // Fuente unica del escaneo (contrato HDG §A.1). Sin ella (backend anterior), lo de siempre.
+  const benefit = pickScanBenefit(data?.scanBenefit);
+  const scansWithoutPages = Number(scanRequests.pendingWithoutPageCount) || 0;
 
   const planDescription =
     [labelWithPrefix("Subscription", plan.subscriptionStatus), labelWithPrefix("Payment", plan.paymentStatus)]
@@ -225,7 +232,11 @@ function UsageTab({ data, isLoading, isError, error }) {
           label="Open & Scan"
           value={scanRequests.total || 0}
           description={
-            (scan.completedInCycle || 0) + " completed page(s), " + (scan.pendingInCycle || 0) + " pending page(s)"
+            benefit
+              ? benefit.unlimited
+                ? (benefit.label || "Unlimited scanning") + (scansWithoutPages ? ", " + scansWithoutPages + " in progress" : "")
+                : (benefit.usedPagesInCycle ?? 0) + " page(s) used" + (scansWithoutPages ? ", " + scansWithoutPages + " scan(s) in progress" : "")
+              : (scan.completedInCycle || 0) + " completed page(s), " + (scan.pendingInCycle || 0) + " pending page(s)"
           }
           icon={ScanLine}
         />
@@ -237,14 +248,38 @@ function UsageTab({ data, isLoading, isError, error }) {
         />
       </StatGrid>
 
-      <Section title="Usage" description={entitlements.scan?.description || "Current billing usage for this cycle."}>
-        <UsageBar
-          label="Scan pages"
-          description="Pages processed through approved scan work."
-          used={scan.used || 0}
-          included={scan.monthlyIncluded}
-          remaining={scan.remainingMonthly}
-        />
+      <Section
+        title="Usage"
+        description={benefit?.description || entitlements.scan?.description || "Current billing usage for this cycle."}
+      >
+        {benefit ? (
+          <>
+            <UsageBar
+              label={benefit.unlimited ? benefit.label || "Unlimited scanning" : "Scan pages"}
+              description={scansWithoutPages ? "Pages are counted once each scan is completed." : "Pages scanned in this billing cycle."}
+              used={benefit.usedPagesInCycle ?? 0}
+              included={benefit.unlimited ? null : benefit.includedPagesPerCycle}
+              remaining={benefit.remainingPagesInCycle}
+            />
+            {scanBenefitDetails(benefit, { inProgress: scansWithoutPages }).length ? (
+              <View className={INSET + " gap-1"}>
+                {scanBenefitDetails(benefit, { inProgress: scansWithoutPages }).map((line) => (
+                  <Text key={line} className="font-brand text-[13px] leading-5 text-ink/70">
+                    {line}
+                  </Text>
+                ))}
+              </View>
+            ) : null}
+          </>
+        ) : (
+          <UsageBar
+            label="Scan pages"
+            description="Pages processed through approved scan work."
+            used={scan.used || 0}
+            included={scan.monthlyIncluded}
+            remaining={scan.remainingMonthly}
+          />
+        )}
         <UsageBar
           label="Open and scan requests"
           description="Client requests to open mail and create digital scan work."
@@ -369,13 +404,18 @@ function StatementTab({ data, isLoading, isError, error }) {
 }
 
 /** Una factura de Zoho: numero, tipo, fechas, importe, estado y, si se puede, "Pay". */
-function ZohoInvoiceRow({ invoice, canPay, paying, disabled, onPay }) {
+function ZohoInvoiceRow({ invoice, canPay, paying, disabled, onPay, onOpenPdf }) {
   const status = zohoInvoiceStatus(invoice.status);
+  const lines = Array.isArray(invoice.lines) ? invoice.lines.filter((line) => line && line.description) : [];
+  // PDF de muestra de la cuenta demo: lo sirve la API con la sesion (contrato HDG §A.5).
+  const pdfPath = apiRelativePath(invoice.pdfPath, { prefix: "/client/app-review-demo/billing/invoices/" });
   return (
     <View className={INSET}>
       <View className="flex-row items-start justify-between gap-3">
         <View className="min-w-0 flex-1">
-          <Text className="font-brand-bold text-[14px] text-ink">{invoice.number || "Invoice"}</Text>
+          <Text className="font-brand-bold text-[14px] text-ink">
+            {(invoice.number || "Invoice") + (invoice.sample === true ? " · SAMPLE" : "")}
+          </Text>
           <Text className="mt-0.5 font-brand text-[13px] text-ink/60">
             {zohoInvoiceKindLabel(invoice.kind) + (invoice.dueDate ? " · Due " + invoice.dueDate : invoice.date ? " · " + invoice.date : "")}
           </Text>
@@ -395,6 +435,28 @@ function ZohoInvoiceRow({ invoice, canPay, paying, disabled, onPay }) {
           </ActionButton>
         ) : null}
       </View>
+      {lines.length ? (
+        <View className="mt-3 gap-1 border-t border-ink/[0.08] pt-3">
+          {lines.map((line, index) => (
+            <View key={line.description + index} className="flex-row items-start justify-between gap-3">
+              <Text className="min-w-0 flex-1 font-brand text-[13px] text-ink/70">{line.description}</Text>
+              <Text className="font-brand text-[13px] text-ink">{formatMoneyCents(line.amountCents, invoice.currency)}</Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
+      {pdfPath && onOpenPdf ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={"Open invoice " + (invoice.number || "")}
+          // El estado va en la clave de la cache: una factura que pasa a pagada no se ve con el PDF anterior.
+          onPress={() => onOpenPdf({ id: "invoice-" + (invoice.invoiceId || invoice.number) + "-" + String(invoice.status || ""), apiPath: pdfPath, number: invoice.number })}
+          className="mt-3 flex-row items-center gap-2 active:opacity-70"
+        >
+          <FileText size={16} color={palette.glyph} />
+          <Text className="font-brand-semibold text-[14px] text-ink">View invoice PDF</Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 }
@@ -407,10 +469,15 @@ function ZohoInvoiceRow({ invoice, canPay, paying, disabled, onPay }) {
  * capabilities.billing.zoho las permite. Al volver del navegador se relee
  * billing/payment: la vuelta no confirma nada.
  */
-function ZohoPaymentTab({ data, capabilities, onOpenZohoPage, openingPath }) {
+function ZohoPaymentTab({ data, capabilities, onOpenZohoPage, openingPath, onUpdateDemoCard, updatingDemoCard, onOpenPdf }) {
   const zoho = data?.zoho || null;
   const unavailable = data?.zohoUnavailable || (!zoho ? capabilities.zoho?.unavailableReason || "ZOHO_UNAVAILABLE" : null);
-  const actions = zohoBillingActions(capabilities);
+  // Cuenta demo (zoho.demo, contrato HDG §A.5): tarjeta ficticia y acciones
+  // simuladas por el backend. Ninguna pagina de Zoho ni navegador.
+  const demo = zoho?.demo === true;
+  const actions = demo
+    ? { available: true, unavailableReason: null, payInvoices: false, updateCard: zoho?.actions?.updateCard === true, addPaymentMethod: false }
+    : zohoBillingActions(capabilities);
   const plan = data?.plan || {};
   const cards = Array.isArray(zoho?.cards) ? zoho.cards : [];
   const invoices = sortZohoInvoices(zoho?.invoices);
@@ -430,12 +497,20 @@ function ZohoPaymentTab({ data, capabilities, onOpenZohoPage, openingPath }) {
           cards.map((card, index) => (
             <View key={(card.last4 || "card") + "-" + index} className={INSET}>
               <View className="flex-row items-center justify-between gap-3">
-                <Text className="font-brand-semibold text-[16px] tracking-widest text-ink">{"•••• " + (card.last4 || "----")}</Text>
+                <Text className="font-brand-semibold text-[16px] tracking-widest text-ink">
+                  {(card.brand ? card.brand + " " : "") + "•••• " + (card.last4 || "----")}
+                </Text>
                 <CreditCard size={18} color={palette.glyph} />
               </View>
               <Text className="mt-1.5 font-brand text-[13px] text-ink/60">
                 {"Expires " + String(card.expMonth || "--").padStart(2, "0") + "/" + String(card.expYear || "--").slice(-2)}
               </Text>
+              {card.label ? <Text className="mt-1 font-brand text-[13px] text-ink/60">{card.label}</Text> : null}
+              {String(card.status || "").toLowerCase() === "declined" ? (
+                <Text className="mt-1 font-brand-semibold text-[13px] text-rose-700">
+                  The last charge on this card was declined. Update it so your center can try again.
+                </Text>
+              ) : null}
             </View>
           ))
         ) : (
@@ -444,7 +519,12 @@ function ZohoPaymentTab({ data, capabilities, onOpenZohoPage, openingPath }) {
           </View>
         )}
 
-        {actions.updateCard && cards.length ? (
+        {demo && actions.updateCard ? (
+          <ActionButton variant="primary" icon={CreditCard} loading={updatingDemoCard} disabled={updatingDemoCard} onPress={onUpdateDemoCard}>
+            Update demo card
+          </ActionButton>
+        ) : null}
+        {!demo && actions.updateCard && cards.length ? (
           <ActionButton
             variant="primary"
             icon={ExternalLink}
@@ -468,7 +548,9 @@ function ZohoPaymentTab({ data, capabilities, onOpenZohoPage, openingPath }) {
         ) : null}
 
         <Text className="font-brand text-[14px] leading-5 text-ink/60">
-          {actions.available
+          {demo
+            ? "Demo account: this card and these invoices are samples. Nothing is charged."
+            : actions.available
             ? "Card changes and payments open a secure page. Come back to the app when you are done; it can take a moment to update here."
             : (data?.billingPortal?.unavailableReason || "Billing is managed by your center.") + " Contact your center if you need help."}
         </Text>
@@ -484,6 +566,7 @@ function ZohoPaymentTab({ data, capabilities, onOpenZohoPage, openingPath }) {
               paying={openingPath === "invoice:" + invoice.invoiceId}
               disabled={busy}
               onPay={() => onOpenZohoPage(zohoInvoicePayPath(invoice.invoiceId), "invoice:" + invoice.invoiceId)}
+              onOpenPdf={onOpenPdf}
             />
           ))
         ) : (
@@ -505,7 +588,7 @@ function ZohoPaymentTab({ data, capabilities, onOpenZohoPage, openingPath }) {
                 <Text className="font-brand-semibold text-[14px] text-ink">{formatMoneyCents(payment.amountCents, payment.currency)}</Text>
               </View>
               <Text className="mt-0.5 font-brand text-[13px] text-ink/60">
-                {[payment.date, Array.isArray(payment.invoiceNumbers) && payment.invoiceNumbers.length ? payment.invoiceNumbers.join(", ") : null]
+                {[payment.date, payment.mode || null, Array.isArray(payment.invoiceNumbers) && payment.invoiceNumbers.length ? payment.invoiceNumbers.join(", ") : null]
                   .filter(Boolean)
                   .join(" · ")}
               </Text>
@@ -526,7 +609,7 @@ function ZohoPaymentTab({ data, capabilities, onOpenZohoPage, openingPath }) {
   );
 }
 
-function PaymentTab({ data, capabilities, isLoading, isError, error, onOpenPortal, isOpening, onOpenZohoPage, openingZohoPath }) {
+function PaymentTab({ data, capabilities, isLoading, isError, error, onOpenPortal, isOpening, onOpenZohoPage, openingZohoPath, onUpdateDemoCard, updatingDemoCard, onOpenPdf }) {
   if (isLoading) {
     return (
       <View className="gap-4">
@@ -543,7 +626,17 @@ function PaymentTab({ data, capabilities, isLoading, isError, error, onOpenPorta
   // Cada proveedor con su pantalla: Zoho no tiene ni suscripcion ni portal de Stripe.
   const view = billingView(capabilities);
   if (view === BILLING_VIEW_ZOHO) {
-    return <ZohoPaymentTab data={data} capabilities={capabilities} onOpenZohoPage={onOpenZohoPage} openingPath={openingZohoPath} />;
+    return (
+      <ZohoPaymentTab
+        data={data}
+        capabilities={capabilities}
+        onOpenZohoPage={onOpenZohoPage}
+        openingPath={openingZohoPath}
+        onUpdateDemoCard={onUpdateDemoCard}
+        updatingDemoCard={updatingDemoCard}
+        onOpenPdf={onOpenPdf}
+      />
+    );
   }
   if (view !== BILLING_VIEW_STRIPE) {
     return (
@@ -653,6 +746,7 @@ export default function BillingScreen() {
   const queryClient = useQueryClient();
   const { user } = useAuth();
   const [tab, setTab] = useState("usage");
+  const [invoicePdf, setInvoicePdf] = useState(null);
 
   const usageQuery = useQuery({
     queryKey: ["client-billing-usage"],
@@ -670,9 +764,33 @@ export default function BillingScreen() {
   // facturas): billing/payment.
   const capabilities = useCapabilities();
 
+  /**
+   * Tarjeta de la cuenta demo (contrato HDG §A.5): la cambia el backend, sin
+   * Zoho ni navegador. Despues se relee todo lo que depende de la tarjeta (los
+   * reenvios rechazados quedan listos para el reintento).
+   */
+  const demoCardMutation = useMutation({
+    mutationFn: async () => (await api.post("/client/app-review-demo/billing/payment-method", {})).data,
+    onSuccess: (data) => {
+      const card = data?.paymentMethod;
+      Alert.alert(
+        "Demo card updated",
+        card?.last4 ? (card.brand ? card.brand + " " : "") + "ending in " + card.last4 + " is now on file. Nothing was charged." : "Nothing was charged."
+      );
+    },
+    onError: (error) => Alert.alert("Could not update the card", zohoBillingErrorMessage(error)),
+    onSettled: () => {
+      invalidateRequestRelatedQueries(queryClient);
+      notifyCapabilitiesStale("demo-card");
+    },
+  });
+
   const zohoPageMutation = useMutation({
     mutationFn: async ({ path }) => {
-      const url = zohoPageUrl((await api.post(path)).data);
+      const data = (await api.post(path)).data;
+      // Cuenta demo: el backend lo simula y no hay pagina que abrir (url null).
+      if (data?.demo === true && data?.simulated === true) return;
+      const url = zohoPageUrl(data);
       if (!url) throw new Error("INVALID_PAYMENT_URL");
       // Navegador del sistema; la vuelta va al portal web y no confirma nada.
       await WebBrowser.openBrowserAsync(url);
@@ -787,12 +905,25 @@ export default function BillingScreen() {
           isOpening={portalMutation.isPending}
           onOpenZohoPage={(path, key) => zohoPageMutation.mutate({ path, key: key || path })}
           openingZohoPath={zohoPageMutation.isPending ? zohoPageMutation.variables?.key : null}
+          onUpdateDemoCard={() => {
+            if (!demoCardMutation.isPending) demoCardMutation.mutate();
+          }}
+          updatingDemoCard={demoCardMutation.isPending}
+          onOpenPdf={setInvoicePdf}
         />
       ) : null}
 
       {tab === "payment" ? <MembershipCancellation /> : null}
 
       {tab === "fees" ? <FeeScheduleView /> : null}
+
+      <PdfViewer
+        key={invoicePdf?.id || "invoice-pdf"}
+        media={invoicePdf ? { id: invoicePdf.id, apiPath: invoicePdf.apiPath, mimeType: "application/pdf" } : null}
+        title={"Invoice " + (invoicePdf?.number || "")}
+        fileName={(invoicePdf?.number || "invoice") + ".pdf"}
+        onClose={() => setInvoicePdf(null)}
+      />
     </ScrollView>
   );
 }

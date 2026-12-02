@@ -13,6 +13,7 @@ import {
   describeForwardingOptionsError,
   INSURED_VALUE_MAX_USD,
   INSURED_VALUE_MIN_USD,
+  insuranceAvailableFor,
   insuranceUnavailableMessage,
   insuredValueProblem,
   shippingOptionsProblem,
@@ -29,7 +30,9 @@ import {
 } from "@/lib/address-verification";
 import { hasForwardFormChanges, isQuoteRequiredError, isStaffPreparedForward } from "@/lib/forward-form";
 import { MAIL_FORWARDING_FEE_LABEL, SHIPPING_AND_HANDLING_LABEL, TOTAL_LABEL } from "@/lib/price-display";
+import { letterChargeExplanation } from "@/lib/auto-charge-consent";
 import { useAutoChargeConsent } from "@/lib/use-auto-charge-consent";
+import { useCapabilities } from "@/lib/use-capabilities";
 import { classifyForwardSubmitError, verifyForwardCreated } from "@/lib/forward-submit";
 import { createSingleFlight } from "@/lib/forward-payment";
 import AddressVerificationBadge from "@/components/common/address-verification-badge";
@@ -180,8 +183,11 @@ export default function LetterForwardSheet({ visible, onClose, mailItems, onComp
   // MULTI_FORWARD_LETTERS_ONLY y la seleccion multiple solo deja cartas).
   const items = (mailItems || []).filter((item) => isStaffPreparedForward(item?.type));
   const allLetters = items.length > 0 && items.every((item) => item.type === "LETTER");
-  // Seguro adicional: solo cartas (regla V2).
-  const insuranceAllowed = allLetters;
+  // Seguro adicional: cartas, y sobres grandes solo si el backend lo autoriza
+  // (capabilities.forwarding.insurance.parcels; hoy solo la cuenta demo).
+  const capabilities = useCapabilities();
+  const insuranceCaps = capabilities.forwarding?.insurance || null;
+  const insuranceAllowed = allLetters || (items.length === 1 && insuranceAvailableFor(items[0]?.type, insuranceCaps));
 
   /**
    * Lo que se valida y se manda como shippingOptions: cartas con su formulario
@@ -190,7 +196,9 @@ export default function LetterForwardSheet({ visible, onClose, mailItems, onComp
   function currentOptionsInput() {
     return allLetters
       ? { letterForward: true, trackingRequested, insuranceRequested, insuredValue }
-      : { itemType: items[0]?.type || "LARGE_ENVELOPE", trackingRequested, insuranceRequested: false, insuredValue: "" };
+      : insuranceAllowed
+        ? { itemType: items[0]?.type || "LARGE_ENVELOPE", trackingRequested, insuranceRequested, insuredValue, insurance: insuranceCaps }
+        : { itemType: items[0]?.type || "LARGE_ENVELOPE", trackingRequested, insuranceRequested: false, insuredValue: "" };
   }
 
   const [step, setStep] = useState("fee");
@@ -543,8 +551,9 @@ export default function LetterForwardSheet({ visible, onClose, mailItems, onComp
         <View className="flex-row items-start gap-3 rounded-xl border border-border bg-muted p-4">
           <Scale size={18} color="#334155" style={{ marginTop: 2 }} />
           <Text className="min-w-0 flex-1 font-brand text-sm leading-5 text-foreground">
-            The final price is calculated when staff weighs and prepares your shipment. Nothing is charged now: you
-            will see the complete total before you pay.
+            {letterChargeExplanation(autoCharge.enabled && autoCharge.query.isSuccess ? consent : null, {
+              authorizationAvailable: autoCharge.enabled && autoCharge.query.isSuccess && consent?.canGrant === true,
+            })}
           </Text>
         </View>
 

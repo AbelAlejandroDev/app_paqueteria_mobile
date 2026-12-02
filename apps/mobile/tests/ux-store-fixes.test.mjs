@@ -219,7 +219,8 @@ test("formulario con cambios: cerrar pregunta; sin cambios, se cierra sin pregun
 
 test("LETTER: se pide sin tarifa ni pago; el centro pesa y prepara ('Waiting for staff preparation')", () => {
   const letter = sheet();
-  assert.match(letter, /The final price is calculated when staff weighs and prepares your shipment/);
+  // El texto de cobro depende de la autorizacion real (lib/auto-charge-consent).
+  assert.match(letter, /letterChargeExplanation\(/);
   assert.match(letter, /Waiting for staff preparation/);
   assert.doesNotMatch(letter, /forwarding\/quotes|prepare-payment|Review & Pay|Pay now/);
   // Sin importe cotizado no hay tarjeta de pago (la pieza la pinta solo con quotedAmountCents > 0).
@@ -258,7 +259,8 @@ test("LARGE_ENVELOPE en la hoja: Tracking si, seguro no (V2); lo que viaja es ex
   assert.deepEqual(buildShippingOptions(input), { trackingRequested: true, insuranceRequested: false });
   assert.equal(shippingOptionsProblem(input), null);
   const letter = sheet();
-  assert.match(letter, /const insuranceAllowed = allLetters;/);
+  // Sobre grande con seguro solo si el backend lo autoriza (capabilities.forwarding.insurance.parcels).
+  assert.ok(letter.includes("const insuranceAllowed = allLetters || (items.length === 1 && insuranceAvailableFor(items[0]?.type, insuranceCaps));"));
   assert.match(letter, /: \{ itemType: items\[0\]\?\.type \|\| "LARGE_ENVELOPE", trackingRequested, insuranceRequested: false, insuredValue: "" \};/);
   assert.match(letter, /insuranceUnavailableMessage\("LARGE_ENVELOPE"\)/);
   // La seleccion multiple sigue siendo solo de cartas (backend MULTI_FORWARD_LETTERS_ONLY).

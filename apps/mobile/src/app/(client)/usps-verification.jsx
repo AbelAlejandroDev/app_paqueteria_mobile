@@ -1,23 +1,29 @@
 import { useState } from "react";
-import { Alert, RefreshControl, ScrollView, Text, View } from "react-native";
+import { Alert, Pressable, RefreshControl, ScrollView, Text, View } from "react-native";
 import { router } from "expo-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, FileCheck2, Mail, Upload } from "lucide-react-native";
+import { CheckCircle2, ChevronRight, FileCheck2, FileText, Mail, Upload } from "lucide-react-native";
 
 import { api } from "@/lib/api";
+import { demoActionErrorMessage, uspsDemo } from "@/lib/app-review-demo";
 import { UPLOAD_TIMEOUT_MS } from "@/lib/query-defaults";
+import { invalidateRequestRelatedQueries } from "@/lib/request-cache";
 import { brand } from "@/lib/brand";
 import { formatDate, formatErrorMessage } from "@/lib/utils";
 import {
   canShowUploadForm,
   handleSubmitError,
+  isInReview,
   resolveUspsView,
+  submittedDocuments,
 } from "@/lib/usps-compliance-state";
 import DocumentPickerField from "@/components/common/document-picker-field";
+import { PdfViewer } from "@/components/common/pdf-viewer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, Input } from "@/components/ui/input";
+import { Notice } from "@/components/ui/modal";
 import { Skeleton } from "@/components/ui/skeleton";
 
 const QUERY_KEY = ["client-usps-compliance"];
@@ -64,7 +70,7 @@ function formatFriendlyDate(value) {
  * No hay ningun selector ni boton de envio, y no se montan: asi tampoco se
  * puede abrir la camara ni la galeria.
  */
-function ApprovedState({ view }) {
+function ApprovedState({ view, documents = [], onOpenDocument }) {
   const approvedOn = view.approvedAt ? formatFriendlyDate(view.approvedAt) : null;
   const welcomeId = view.welcomeMessage?.notificationId;
 
@@ -94,8 +100,62 @@ function ApprovedState({ view }) {
             Read your welcome message
           </Button>
         ) : null}
+
+        {documents.length ? (
+          <View className="w-full gap-2">
+            {documents.map((doc) => (
+              <DocumentRow key={doc.id} doc={doc} onOpen={onOpenDocument} />
+            ))}
+          </View>
+        ) : null}
       </CardContent>
     </Card>
+  );
+}
+
+/** Un PDF que se puede abrir dentro de la app: URL firmada o ruta de la API con sesion. */
+function canOpenDocument(doc) {
+  return Boolean((doc.signedUrl || doc.path) && (doc.mimeType || "application/pdf") === "application/pdf");
+}
+
+/** Un documento (enviado o de muestra). Si es un PDF que se puede ver, se abre al tocarlo. */
+function DocumentRow({ doc, onOpen }) {
+  const openable = canOpenDocument(doc) && Boolean(onOpen);
+  const content = (
+    <View className="flex-row items-start gap-3 rounded-lg border border-border bg-muted p-3">
+      <FileText size={18} color="#334155" style={{ marginTop: 2 }} />
+      <View className="min-w-0 flex-1">
+        <Text className="font-brand-medium text-sm text-foreground">{doc.label}</Text>
+        {doc.type ? <Text className="font-brand text-xs text-muted-foreground">Type: {doc.type}</Text> : null}
+        {doc.fileName ? (
+          <Text className="font-brand text-xs text-muted-foreground" numberOfLines={1}>
+            {doc.fileName}
+          </Text>
+        ) : null}
+      </View>
+      {openable ? <ChevronRight size={18} color="#94a3b8" style={{ marginTop: 2 }} /> : null}
+    </View>
+  );
+  if (!openable) return content;
+  return (
+    <Pressable accessibilityRole="button" accessibilityLabel={"Open " + doc.label} onPress={() => onOpen(doc)} className="active:opacity-70">
+      {content}
+    </Pressable>
+  );
+}
+
+/** Lo que el centro tiene en revision, tal como lo devuelve el backend. */
+function SubmittedDocuments({ documents, onOpenDocument }) {
+  return (
+    <View className="gap-3">
+      <Text className="font-brand-semibold text-sm text-foreground">Submitted documents</Text>
+      {documents.map((doc) => (
+        <DocumentRow key={doc.id} doc={doc} onOpen={onOpenDocument} />
+      ))}
+      <Text className="font-brand text-sm leading-5 text-muted-foreground">
+        {"Your center is reviewing these documents. You don't need to submit them again; you'll be notified when the review is complete."}
+      </Text>
+    </View>
   );
 }
 
@@ -106,6 +166,7 @@ export default function UspsVerificationScreen() {
   const [addressId, setAddressId] = useState(null);
   const [photoIdType, setPhotoIdType] = useState("");
   const [addressIdType, setAddressIdType] = useState("");
+  const [openDocument, setOpenDocument] = useState(null);
 
   const query = useQuery({
     queryKey: QUERY_KEY,
@@ -114,7 +175,28 @@ export default function UspsVerificationScreen() {
 
   const record = query.data?.record;
   const view = resolveUspsView(query.data);
-  const showForm = canShowUploadForm(view);
+  // Cuenta demo de App Review: lo dice el backend con el bloque `demo` (contrato
+  // HDG §C.2). Documentos de muestra y acciones simuladas; ni camara ni archivos.
+  const demo = view.approved ? null : uspsDemo(query.data);
+  const showForm = canShowUploadForm(view) && !demo;
+  const inReview = isInReview(view);
+  const documents = submittedDocuments(query.data);
+
+  const demoAction = useMutation({
+    mutationFn: async ({ path }) => (await api.post(path)).data,
+    onSuccess: (data, { kind }) => {
+      if (kind === "approve") {
+        Alert.alert("Form 1583 approved", data?.alreadyApproved ? "This form was already approved." : "Your welcome message is in Notifications.");
+      } else {
+        Alert.alert("Documents submitted", data?.alreadySubmitted ? "These documents are already under review." : "The sample documents are now under review.");
+      }
+    },
+    onError: (error) => Alert.alert("Could not complete the step", demoActionErrorMessage(error)),
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: QUERY_KEY });
+      invalidateRequestRelatedQueries(queryClient);
+    },
+  });
 
   const clearSelection = () => {
     setForm1583(null);
@@ -152,6 +234,8 @@ export default function UspsVerificationScreen() {
       Alert.alert("Documents submitted", "Your USPS paperwork is now under review.");
       clearSelection();
       queryClient.invalidateQueries({ queryKey: QUERY_KEY });
+      // El aviso de "Action required" del panel y las notificaciones cambian con el envio.
+      invalidateRequestRelatedQueries(queryClient);
     },
     // Aprobado mientras el cliente preparaba los archivos: se descartan, se
     // recarga el estado real y la pantalla pasa sola a aprobado, sin alerta.
@@ -183,7 +267,7 @@ export default function UspsVerificationScreen() {
       refreshControl={<RefreshControl refreshing={query.isFetching && !query.isLoading} onRefresh={query.refetch} />}
     >
       {view.approved ? (
-        <ApprovedState view={view} />
+        <ApprovedState view={view} documents={documents} onOpenDocument={setOpenDocument} />
       ) : (
         <Card>
           <CardHeader>
@@ -218,6 +302,49 @@ export default function UspsVerificationScreen() {
                 <Text className="font-brand text-sm text-muted-foreground">Note from the center: {view.reviewReason}</Text>
               ) : null}
             </View>
+
+            {/* En revision: lo enviado, sin formulario (no se invita a mandarlo otra vez). */}
+            {inReview ? <SubmittedDocuments documents={documents} onOpenDocument={setOpenDocument} /> : null}
+
+            {/* Cuenta demo: documentos de muestra del backend y los pasos que
+                el backend marca disponibles (enviar, simular la aprobacion). */}
+            {demo ? (
+              <View className="gap-3">
+                {demo.notice ? <Notice tone="sky">{demo.notice}</Notice> : null}
+                {!inReview && demo.sampleDocuments.length ? (
+                  <View className="gap-2">
+                    <Text className="font-brand-semibold text-sm text-foreground">Sample documents</Text>
+                    {demo.sampleDocuments.map((doc) => (
+                      <DocumentRow
+                        key={doc.field || doc.path}
+                        doc={{ id: "usps-sample-" + doc.field, label: doc.label, type: doc.documentType, fileName: doc.fileName, mimeType: doc.mimeType, path: doc.path }}
+                        onOpen={setOpenDocument}
+                      />
+                    ))}
+                  </View>
+                ) : null}
+                {demo.submit ? (
+                  <Button
+                    icon={<Upload size={18} color={brand.primaryForeground} />}
+                    loading={demoAction.isPending && demoAction.variables?.kind === "submit"}
+                    disabled={demoAction.isPending}
+                    onPress={() => demoAction.mutate({ kind: "submit", path: demo.submit.path })}
+                  >
+                    {demo.submit.label || "Submit sample documents"}
+                  </Button>
+                ) : null}
+                {demo.simulateApproval ? (
+                  <Button
+                    variant="outline"
+                    loading={demoAction.isPending && demoAction.variables?.kind === "approve"}
+                    disabled={demoAction.isPending}
+                    onPress={() => demoAction.mutate({ kind: "approve", path: demo.simulateApproval.path })}
+                  >
+                    {demo.simulateApproval.label || "Simulate Approval"}
+                  </Button>
+                ) : null}
+              </View>
+            ) : null}
 
             {/* Sin permiso de subida no se monta nada que abra la camara o los
                 archivos, aunque el estado no sea aprobado. */}
@@ -279,6 +406,22 @@ export default function UspsVerificationScreen() {
           </CardContent>
         </Card>
       )}
+
+      {/* Documentos dentro de la app: URL firmada del backend, o la ruta de la
+          API con la sesion para los de muestra. */}
+      <PdfViewer
+        key={openDocument?.id || "usps-document"}
+        media={
+          openDocument
+            ? openDocument.path
+              ? { id: openDocument.id, apiPath: openDocument.path, mimeType: "application/pdf" }
+              : { id: "usps-" + openDocument.id, signedUrl: openDocument.signedUrl, mimeType: "application/pdf" }
+            : null
+        }
+        title={openDocument?.label || "Document"}
+        fileName={openDocument?.fileName || "document.pdf"}
+        onClose={() => setOpenDocument(null)}
+      />
     </ScrollView>
   );
 }

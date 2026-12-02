@@ -21,7 +21,7 @@ export function findDefaultAddress(items) {
  */
 export function forwardFieldsFromAddress(address) {
   return {
-    recipient: address?.name || "",
+    recipient: address?.name || address?.recipient || "",
     address1: address?.addressLine1 || "",
     address2: address?.addressLine2 || "",
     city: address?.city || "",
