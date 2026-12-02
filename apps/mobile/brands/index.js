@@ -157,6 +157,11 @@ const BRANDS = {
     // pantalla y la consulta: el maximo, el texto y si se ofrece los da la API.
     // The Worx no lo tiene y no llama al endpoint.
     forwardingAutoCharge: true,
+    // Sin la franja naranja de "Sandbox" (decision del propietario, 2026-11-30):
+    // HDG no la quiere ni en las builds de Sandbox. Solo quita ese aviso visual;
+    // el entorno, la API y sus guardas no cambian, y el aviso ROJO de build y
+    // servidor de entornos distintos sigue saliendo (lib/environment-indicator).
+    sandboxBanner: false,
     // Dominios de HDG (backend feat/hdg-production-supabase, 3078f4e,
     // docs/HDG_MOBILE_PRODUCTION_HANDOFF.md §2): Sandbox en `sandbox-core`,
     // Production en `core`. Son APIs y bases distintas. Hasta que se promueva

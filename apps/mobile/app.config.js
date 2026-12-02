@@ -244,6 +244,9 @@ module.exports = {
         // Autorizacion de cobro automatico de reenvios (lib/auto-charge-consent).
         // Solo HDG; en The Worx false y la app no llama al endpoint.
         forwardingAutoCharge: brand.forwardingAutoCharge === true,
+        // Franja naranja de Sandbox (components/common/sandbox-frame). HDG la
+        // apaga; el aviso rojo de entornos cruzados no depende de esto.
+        sandboxBanner: brand.sandboxBanner !== false,
       },
     },
   },

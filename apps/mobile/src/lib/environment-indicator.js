@@ -13,12 +13,17 @@
  * "unspecified" (desarrollo local del backend) no es sandbox ni production:
  * se sigue la build. Si build y servidor no coinciden se avisa en rojo: es
  * justo lo que no deberia pasar nunca.
+ *
+ * `showSandboxBanner: false` (marca HDG, extra.brand.sandboxBanner) quita solo
+ * la franja de rutina de Sandbox. El aviso rojo de entornos cruzados sale
+ * siempre: es una proteccion, no decoracion.
  */
-export function sandboxIndicator({ apiEnvironment, serverEnvironment } = {}) {
+export function sandboxIndicator({ apiEnvironment, serverEnvironment, showSandboxBanner = true } = {}) {
   const hidden = { visible: false, label: null, mismatch: false };
 
   if (serverEnvironment === "sandbox") {
     const mismatch = apiEnvironment === "production";
+    if (!mismatch && !showSandboxBanner) return hidden;
     return {
       visible: true,
       mismatch,
@@ -34,6 +39,7 @@ export function sandboxIndicator({ apiEnvironment, serverEnvironment } = {}) {
   }
 
   if (apiEnvironment === "sandbox") {
+    if (!showSandboxBanner) return hidden;
     return { visible: true, mismatch: false, label: "Sandbox: test environment. Data and payments here are not real." };
   }
   return hidden;

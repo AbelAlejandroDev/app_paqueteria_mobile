@@ -143,11 +143,14 @@ export default function LoginScreen() {
         behavior="padding"
       >
         <ScrollView
-          contentContainerClassName={cn("flex-grow justify-center", compact ? "px-4 py-6" : "px-6 py-10")}
+          // Centrado optico: mas aire abajo que arriba, para que en pantallas
+          // altas la tarjeta no quede flotando en mitad de un hueco.
+          contentContainerClassName={cn("flex-grow justify-center", compact ? "px-4 pt-6 pb-12" : "px-6 pt-8 pb-20")}
           keyboardShouldPersistTaps="handled"
         >
           <View
-            className={cn("rounded-2xl border border-border bg-card", compact ? "px-5 py-6" : "p-6")}
+            // Ancho maximo: en tablets y pantallas anchas no se estira de borde a borde.
+            className={cn("w-full max-w-[440px] self-center rounded-2xl border border-border bg-card", compact ? "px-5 py-6" : "p-6")}
             style={{ shadowColor: brand.palette.shadow, shadowOpacity: 0.06, shadowRadius: 14, shadowOffset: { width: 0, height: 3 }, elevation: 2 }}
           >
             <BrandIdentity centered className="mb-2" />

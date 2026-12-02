@@ -185,15 +185,20 @@ test("HDG production: build, config y update van a core.hdgexecutivesuites.com; 
   assert.equal(resolveApiConfig({ brand: BRANDS.hdg, env: {} }).environment, "sandbox");
 });
 
-test("toda build de HDG Sandbox enseña la franja de pruebas desde el arranque (antes del login)", () => {
+test("HDG Sandbox: sigue siendo Sandbox, sin franja naranja, y con el aviso rojo si el servidor es Production", () => {
   for (const name of ["hdg-development", "hdg-preview", "hdg-simulator", "hdg-testflight-sandbox"]) {
     const expo = appConfigWith(resolved(name).env);
+    const showSandboxBanner = expo.extra.brand.sandboxBanner;
     assert.equal(expo.extra.api.environment, "sandbox", name);
-    assert.equal(sandboxIndicator({ apiEnvironment: expo.extra.api.environment, serverEnvironment: null }).visible, true, name);
+    assert.equal(showSandboxBanner, false, name);
+    assert.equal(sandboxIndicator({ apiEnvironment: expo.extra.api.environment, serverEnvironment: null, showSandboxBanner }).visible, false, name);
+    const crossed = sandboxIndicator({ apiEnvironment: expo.extra.api.environment, serverEnvironment: "production", showSandboxBanner });
+    assert.equal(crossed.visible && crossed.mismatch, true, name);
   }
   for (const name of ["worx-production", "worx-preview"]) {
     const expo = appConfigWith(resolved(name).env);
-    assert.equal(sandboxIndicator({ apiEnvironment: expo.extra.api.environment, serverEnvironment: null }).visible, false, name);
+    assert.equal(expo.extra.brand.sandboxBanner, true, name);
+    assert.equal(sandboxIndicator({ apiEnvironment: expo.extra.api.environment, serverEnvironment: null, showSandboxBanner: true }).visible, false, name);
   }
 });
 

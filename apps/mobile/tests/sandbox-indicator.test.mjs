@@ -51,6 +51,25 @@ test("build y servidor que no coinciden se avisan en rojo", () => {
   assert.equal(sandboxAppProdServer.mismatch, true);
 });
 
+test("showSandboxBanner: false quita la franja de rutina, nunca el aviso rojo", () => {
+  const off = { showSandboxBanner: false };
+  assert.equal(sandboxIndicator({ apiEnvironment: hdgBuild, serverEnvironment: null, ...off }).visible, false);
+  assert.equal(sandboxIndicator({ apiEnvironment: hdgBuild, serverEnvironment: "sandbox", ...off }).visible, false);
+  assert.equal(sandboxIndicator({ apiEnvironment: hdgBuild, serverEnvironment: "unspecified", ...off }).visible, false);
+
+  const prodAppSandboxServer = sandboxIndicator({ apiEnvironment: "production", serverEnvironment: "sandbox", ...off });
+  assert.equal(prodAppSandboxServer.visible, true);
+  assert.equal(prodAppSandboxServer.mismatch, true);
+  const sandboxAppProdServer = sandboxIndicator({ apiEnvironment: "sandbox", serverEnvironment: "production", ...off });
+  assert.equal(sandboxAppProdServer.visible, true);
+  assert.equal(sandboxAppProdServer.mismatch, true);
+});
+
+test("HDG apaga la franja de rutina; The Worx no toca nada", () => {
+  assert.equal(getBrand("hdg").sandboxBanner, false);
+  assert.equal(getBrand("the_worx").sandboxBanner, undefined);
+});
+
 test("sin datos no se inventa nada", () => {
   assert.equal(sandboxIndicator().visible, false);
 });
@@ -59,7 +78,7 @@ test("la franja envuelve la app y lee environment de las capacidades", () => {
   assert.match(read("src/app/_layout.jsx"), /<SandboxFrame>/);
   const frame = read("src/components/common/sandbox-frame.jsx");
   assert.match(frame, /const \{ environment \} = useCapabilities\(\);/);
-  assert.match(frame, /sandboxIndicator\(\{ apiEnvironment, serverEnvironment: environment \}\)/);
+  assert.match(frame, /sandboxIndicator\(\{\s*apiEnvironment,\s*serverEnvironment: environment,\s*showSandboxBanner: brand\.sandboxBanner !== false,\s*\}\)/);
   assert.match(frame, /SafeAreaInsetsContext\.Provider value=\{\{ \.\.\.insets, top: 0 \}\}/, "no duplica el inset superior");
   assert.match(read("src/lib/api.js"), /export const apiEnvironment = apiConfig\.environment;/);
 });

@@ -2,6 +2,7 @@ import { Text, View } from "react-native";
 import { SafeAreaInsetsContext, useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { apiEnvironment } from "@/lib/api";
+import { brand } from "@/lib/brand";
 import { sandboxIndicator } from "@/lib/environment-indicator";
 import { useCapabilities } from "@/lib/use-capabilities";
 
@@ -15,7 +16,13 @@ import { useCapabilities } from "@/lib/use-capabilities";
 export default function SandboxFrame({ children }) {
   const insets = useSafeAreaInsets();
   const { environment } = useCapabilities();
-  const indicator = sandboxIndicator({ apiEnvironment, serverEnvironment: environment });
+  // HDG apaga la franja de rutina (extra.brand.sandboxBanner); el aviso rojo de
+  // entornos cruzados sale igual.
+  const indicator = sandboxIndicator({
+    apiEnvironment,
+    serverEnvironment: environment,
+    showSandboxBanner: brand.sandboxBanner !== false,
+  });
 
   if (!indicator.visible) return children;
 
