@@ -285,7 +285,8 @@ test("hdg-testflight-sandbox: build de tienda contra HDG Sandbox, con canal OTA 
     host: "sandbox-core.hdgexecutivesuites.com",
   });
   const expo = appConfigWith(profileEnv("hdg-testflight-sandbox"));
-  assert.equal(expo.ios.bundleIdentifier, "com.hdgexecutivesuites.clientportal");
+  // App HDG Sandbox independiente (2026-12-03): otro bundle, mismo proyecto EAS.
+  assert.equal(expo.ios.bundleIdentifier, "com.hdgexecutivesuites.clientportal.sandbox");
   assert.equal(expo.extra.eas.projectId, BRANDS.hdg.easProjectId);
   assert.equal(expo.extra.api.environment, "sandbox");
 });
@@ -295,8 +296,10 @@ test("ningun otro perfil usa el canal de TestFlight Sandbox; hdg-production usa 
     assert.notEqual(profileEnv(name).channel ?? eas.build[name].channel, "testflight-sandbox", name);
   }
   assert.equal(profileEnv("hdg-production").channel ?? eas.build["base-production"].channel, "production");
-  // Submit: My HDG Mail en App Store Connect (equipo The Workbox, LLC), nunca la app de The Worx.
-  assert.deepEqual(eas.submit["hdg-testflight-sandbox"], { ios: { ascAppId: "6835613644", appleTeamId: "3KX6P6C79Q" } });
+  // Submit: nunca el registro de My HDG Mail (Production) ni el de The Worx. El
+  // ascAppId de HDG Sandbox se pone al crear su registro en App Store Connect.
+  assert.equal(eas.submit["hdg-testflight-sandbox"].ios.appleTeamId, "3KX6P6C79Q");
+  assert.notEqual(eas.submit["hdg-testflight-sandbox"].ios.ascAppId, eas.submit["hdg-production"].ios.ascAppId);
   assert.notEqual(eas.submit["hdg-testflight-sandbox"].ios.ascAppId, eas.submit["worx-production"].ios.ascAppId);
   assert.equal(eas.submit["hdg-testflight-sandbox"].android, undefined, "solo iOS: TestFlight");
 });

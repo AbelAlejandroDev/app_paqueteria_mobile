@@ -29,6 +29,9 @@ const API_BASE_URL = assertRuntimeApi({
 /** "sandbox" | "production": de que entorno es esta build. */
 export const apiEnvironment = apiConfig.environment;
 
+/** La API validada de esta build (Settings la ensena en las builds de Sandbox). */
+export const apiBaseUrl = API_BASE_URL;
+
 /** Milisegundos antes de dar una peticion por perdida (API_TIMEOUT_MS al construir). */
 export const API_TIMEOUT_MS = Number(Constants.expoConfig?.extra?.network?.timeoutMs) || DEFAULT_TIMEOUT_MS;
 

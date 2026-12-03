@@ -43,7 +43,7 @@ const resolved = (name) => profilesForBrand(eas, name.startsWith("hdg-") ? "hdg"
 
 test("cada marca es su propio proyecto de EAS, con su bundle id, application id y esquema", () => {
   const worx = appConfigWith({ APP_BRAND: "the_worx" });
-  const hdg = appConfigWith({ APP_BRAND: "hdg", APP_ENV: "sandbox" });
+  const hdg = appConfigWith({ APP_BRAND: "hdg", APP_ENV: "production" });
   assert.equal(worx.extra.eas.projectId, "922f4b80-6a1f-4072-a4df-c0d35fe374c8");
   assert.equal(hdg.extra.eas.projectId, "2e12104c-c190-48aa-b044-da110d34e8f1");
   assert.equal(worx.owner, "ab-estrategia-360");
@@ -163,7 +163,8 @@ test("version comercial, numeros de build remotos y autoIncrement solo en builds
 test("submit: cada marca con su app de App Store Connect; HDG production a My HDG Mail", () => {
   assert.deepEqual(eas.submit["worx-production"].ios, { ascAppId: "6822867406" });
   assert.deepEqual(eas.submit["worx-production"].android, { track: "internal", releaseStatus: "draft" });
-  assert.deepEqual(eas.submit["hdg-testflight-sandbox"].ios, { ascAppId: "6835613644", appleTeamId: "3KX6P6C79Q" });
+  // HDG Sandbox es otra app: nunca el registro de My HDG Mail (su ascAppId se pone al crearla).
+  assert.deepEqual(eas.submit["hdg-testflight-sandbox"].ios, { appleTeamId: "3KX6P6C79Q" });
   assert.deepEqual(eas.submit["hdg-production"], {
     ios: { ascAppId: "6835613644", appleTeamId: "3KX6P6C79Q" },
     android: { track: "internal", releaseStatus: "draft" },
@@ -185,13 +186,15 @@ test("HDG production: build, config y update van a core.hdgexecutivesuites.com; 
   assert.equal(resolveApiConfig({ brand: BRANDS.hdg, env: {} }).environment, "sandbox");
 });
 
-test("HDG Sandbox: sigue siendo Sandbox, sin franja naranja, y con el aviso rojo si el servidor es Production", () => {
+test("HDG Sandbox: sigue siendo Sandbox, con su franja (app HDG Sandbox), y con el aviso rojo si el servidor es Production", () => {
+  // La app HDG Sandbox (2026-12-03) enseña la franja; My HDG Mail (Production) nunca.
+  assert.equal(appConfigWith({ APP_BRAND: "hdg", APP_ENV: "production" }).extra.brand.sandboxBanner, false);
   for (const name of ["hdg-development", "hdg-preview", "hdg-simulator", "hdg-testflight-sandbox"]) {
     const expo = appConfigWith(resolved(name).env);
     const showSandboxBanner = expo.extra.brand.sandboxBanner;
     assert.equal(expo.extra.api.environment, "sandbox", name);
-    assert.equal(showSandboxBanner, false, name);
-    assert.equal(sandboxIndicator({ apiEnvironment: expo.extra.api.environment, serverEnvironment: null, showSandboxBanner }).visible, false, name);
+    assert.equal(showSandboxBanner, true, name);
+    assert.equal(sandboxIndicator({ apiEnvironment: expo.extra.api.environment, serverEnvironment: null, showSandboxBanner }).visible, true, name);
     const crossed = sandboxIndicator({ apiEnvironment: expo.extra.api.environment, serverEnvironment: "production", showSandboxBanner });
     assert.equal(crossed.visible && crossed.mismatch, true, name);
   }
@@ -318,10 +321,13 @@ test("google-services.json: el de cada marca es de su app y de su proyecto", () 
 });
 
 test("HDG: su google-services.json va en el build y Android registra push con el", () => {
-  const expo = appConfigWith({ APP_BRAND: "hdg", APP_ENV: "sandbox", EXPO_PUBLIC_API_URL: "https://sandbox-core.hdgexecutivesuites.com/api/v1" });
+  const expo = appConfigWith({ APP_BRAND: "hdg", APP_ENV: "production", EXPO_PUBLIC_API_URL: "https://core.hdgexecutivesuites.com/api/v1" });
   assert.equal(expo.extra.push.androidFcmConfigured, true);
   assert.equal(expo.android.googleServicesFile, "./assets/brands/hdg/google-services.json", "nunca el de otra marca");
   assert.equal(expo.android.package, "com.hdgexecutivesuites.clientportal");
+  // HDG Sandbox (paquete .sandbox): solo con su propio google-services.sandbox.json.
+  const sandbox = appConfigWith({ APP_BRAND: "hdg", APP_ENV: "sandbox", EXPO_PUBLIC_API_URL: "https://sandbox-core.hdgexecutivesuites.com/api/v1" });
+  assert.notEqual(sandbox.android.googleServicesFile, "./assets/brands/hdg/google-services.json");
   assert.equal(expo.extra.eas.projectId, "2e12104c-c190-48aa-b044-da110d34e8f1", "tokens Expo del proyecto de HDG");
   // Production usa el mismo google-services.json de HDG, nunca el de The Worx.
   assert.equal(appConfigWith({ APP_BRAND: "hdg", APP_ENV: "production" }).android.googleServicesFile, "./assets/brands/hdg/google-services.json");

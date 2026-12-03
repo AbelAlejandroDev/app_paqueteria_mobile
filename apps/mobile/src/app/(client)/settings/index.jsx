@@ -9,7 +9,8 @@ import { brand } from "@/lib/brand";
 import { overWhite } from "@/lib/colors";
 import * as Updates from "expo-updates";
 import { formatAppVersion, formatTimeZone } from "@/lib/app-info";
-import { describeRunningUpdate } from "@/lib/update-info";
+import { describeBuildEnvironment, describeRunningUpdate } from "@/lib/update-info";
+import { apiEnvironment, apiBaseUrl } from "@/lib/api";
 import { usePrivacyPolicy } from "@/lib/use-privacy-policy";
 import { autoChargeSettingsVisible } from "@/lib/auto-charge-consent";
 import { serviceAllowed } from "@/lib/capabilities";
@@ -143,6 +144,10 @@ export default function SettingsScreen() {
         : "Not assigned",
     },
     { label: "App", value: brand.appName || brand.name },
+    // Solo en HDG Sandbox (y cualquier build que no sea de Production).
+    ...(describeBuildEnvironment({ environment: apiEnvironment, apiUrl: apiBaseUrl })
+      ? [{ label: "Environment", value: describeBuildEnvironment({ environment: apiEnvironment, apiUrl: apiBaseUrl }) }]
+      : []),
     { label: "App Version", value: formatAppVersion() },
     // Que actualizacion OTA esta corriendo (o "Built-in"): se compara con el
     // Update ID de EAS para saber si el movil ya aplico una publicacion.

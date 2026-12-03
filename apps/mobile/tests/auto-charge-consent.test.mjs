@@ -526,15 +526,21 @@ test("precio: solo Shipping & Handling, Mail Forwarding Fee y Total", () => {
 // ── Aislamiento HDG / The Worx ──────────────────────────────────────────────
 
 /** app.config.js tal como lo evalua EAS para una marca. */
+// La identidad de tienda de cada marca: Production (HDG Sandbox es otra app,
+// tests/hdg-sandbox-app.test.mjs).
 function appConfig(brandId) {
   const previous = process.env.APP_BRAND;
+  const previousEnv = process.env.APP_ENV;
   process.env.APP_BRAND = brandId;
+  process.env.APP_ENV = "production";
   delete require.cache[require.resolve("../app.config.js")];
   try {
     return require("../app.config.js").expo;
   } finally {
     if (previous === undefined) delete process.env.APP_BRAND;
     else process.env.APP_BRAND = previous;
+    if (previousEnv === undefined) delete process.env.APP_ENV;
+    else process.env.APP_ENV = previousEnv;
     delete require.cache[require.resolve("../app.config.js")];
   }
 }

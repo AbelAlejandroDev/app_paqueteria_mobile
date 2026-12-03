@@ -353,7 +353,9 @@ test("aviso de pago: Pay now solo con https; Stripe solo se nombra con Stripe", 
 
 test("iOS de HDG: bundle id, push con expo-notifications y textos de permisos; sin microfono", () => {
   const expo = appConfigWith(HDG_ENV);
-  assert.equal(expo.ios.bundleIdentifier, "com.hdgexecutivesuites.clientportal");
+  // HDG_ENV es Sandbox: la app HDG Sandbox; Production conserva el suyo.
+  assert.equal(expo.ios.bundleIdentifier, "com.hdgexecutivesuites.clientportal.sandbox");
+  assert.equal(appConfigWith({ ...HDG_ENV, APP_ENV: "production", EXPO_PUBLIC_API_URL: "https://core.hdgexecutivesuites.com/api/v1" }).ios.bundleIdentifier, "com.hdgexecutivesuites.clientportal");
   assert.equal(expo.ios.config.usesNonExemptEncryption, false);
   const plugin = (name) => expo.plugins.find((p) => (Array.isArray(p) ? p[0] : p) === name);
   assert.ok(plugin("expo-notifications"), "anade aps-environment y la capacidad Push Notifications");
@@ -365,7 +367,7 @@ test("iOS de HDG: bundle id, push con expo-notifications y textos de permisos; s
 });
 
 test("Android de HDG: Firebase de HDG y canal de avisos declarado antes de pedir permiso", () => {
-  const expo = appConfigWith(HDG_ENV);
+  const expo = appConfigWith({ ...HDG_ENV, APP_ENV: "production", EXPO_PUBLIC_API_URL: "https://core.hdgexecutivesuites.com/api/v1" });
   assert.equal(expo.android.package, "com.hdgexecutivesuites.clientportal");
   assert.equal(expo.android.googleServicesFile, "./assets/brands/hdg/google-services.json");
   const push = read("src/lib/push-notifications.js");

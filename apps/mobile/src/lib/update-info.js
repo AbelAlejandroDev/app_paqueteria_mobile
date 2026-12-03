@@ -17,3 +17,21 @@ export function describeRunningUpdate({ updateId, isEmbeddedLaunch, channel } = 
   const which = isEmbeddedLaunch || !id ? "Built-in" : id.slice(0, 8);
   return where ? which + " · " + where : which;
 }
+
+/**
+ * La fila "Environment" de Settings: solo en builds que NO son de Production
+ * (HDG Sandbox), con el servidor al que hablan. En Production no se pinta
+ * (null) y esa pantalla queda como estaba.
+ */
+export function describeBuildEnvironment({ environment, apiUrl } = {}) {
+  const env = String(environment || "").trim().toLowerCase();
+  if (!env || env === "production") return null;
+  let host = "";
+  try {
+    host = new URL(String(apiUrl || "")).host;
+  } catch {
+    host = "";
+  }
+  const label = env.charAt(0).toUpperCase() + env.slice(1);
+  return host ? label + " · " + host : label;
+}

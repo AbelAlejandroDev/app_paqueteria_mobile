@@ -73,8 +73,40 @@ function googleServicesProblems(brandId, { read = readGoogleServices, brands = B
   return problems;
 }
 
+/**
+ * El fichero de una variante (HDG Sandbox: google-services.sandbox.json) solo
+ * puede traer el paquete de esa variante y ninguna clave privada. Sin fichero,
+ * esa build no lleva FCM ([]).
+ */
+function variantGoogleServicesProblems(brand, variant) {
+  const file = path.join(APP_DIR, "assets", "brands", brand.id, variant.googleServicesFile || "");
+  if (!variant.googleServicesFile || !fs.existsSync(file)) return null;
+  const config = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (config?.type === "service_account" || "private_key" in (config || {}) || "private_key_id" in (config || {})) {
+    return ["es una clave PRIVADA de cuenta de servicio, no un google-services.json: sacala del repo y subela a EAS"];
+  }
+  const packages = (Array.isArray(config?.client) ? config.client : []).map((c) => c?.client_info?.android_client_info?.package_name).filter(Boolean);
+  const problems = [];
+  if (!packages.includes(variant.bundleId)) problems.push(`no tiene el application id ${variant.bundleId}`);
+  for (const pkg of packages) if (pkg !== variant.bundleId) problems.push(`trae otra app (${pkg}): solo debe estar ${variant.bundleId}`);
+  return problems;
+}
+
 function main() {
   let failed = false;
+  for (const brand of Object.values(BRANDS)) {
+    for (const [name, variant] of Object.entries(brand.variants || {})) {
+      const problems = variantGoogleServicesProblems(brand, variant);
+      if (problems === null) {
+        process.stdout.write(`${brand.id} ${name}: sin ${variant.googleServicesFile} -> Android de ${variant.bundleId} sin push (FCM).\n`);
+      } else if (problems.length) {
+        failed = true;
+        process.stdout.write(`${brand.id} ${name}: MAL\n  - ${problems.join("\n  - ")}\n`);
+      } else {
+        process.stdout.write(`${brand.id} ${name}: ok (${variant.bundleId})\n`);
+      }
+    }
+  }
   for (const brand of Object.values(BRANDS)) {
     const config = readGoogleServices(brand.id);
     if (!config) {
@@ -94,4 +126,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { googleServicesPath, googleServicesProblems, readGoogleServices };
+module.exports = { googleServicesPath, googleServicesProblems, readGoogleServices, variantGoogleServicesProblems };

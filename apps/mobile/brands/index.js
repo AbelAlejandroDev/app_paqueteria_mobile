@@ -242,8 +242,47 @@ const BRANDS = {
     // Login, recuperar y crear contraseña con el logo horizontal oficial en
     // vez del simbolo con el nombre en texto (el logo ya lleva el nombre).
     authLogo: "wordmark",
+    // App HDG Sandbox (2026-12-03): con APP_ENV=sandbox la build es OTRA app,
+    // instalable junto a My HDG Mail (Production) en el mismo telefono: su
+    // propio bundle/paquete (y por tanto su llavero, almacenamiento y sesion),
+    // nombre, esquema de deep link, icono con "SANDBOX" y franja de Sandbox.
+    // Mismo proyecto EAS (hdg-client) y la misma runtime; canales de Sandbox.
+    // Production no cambia: sin variante, los valores de arriba.
+    variants: {
+      sandbox: {
+        appName: "HDG Sandbox",
+        bundleId: "com.hdgexecutivesuites.clientportal.sandbox",
+        scheme: "hdgclientsandbox",
+        // assets/brands/hdg/sandbox (scripts/generate-sandbox-icons.js).
+        assetsDir: "sandbox",
+        // Firebase para Android: solo si existe ese fichero (con el paquete
+        // .sandbox). Sin el, la build no lleva FCM y la app no registra push en
+        // Android (iOS va por APNs y no lo necesita).
+        googleServicesFile: "google-services.sandbox.json",
+        // En la app de pruebas la franja si se ve (la de Production nunca).
+        sandboxBanner: true,
+      },
+    },
   },
 };
+
+/**
+ * La identidad de la app para una marca y un entorno: la de la variante del
+ * entorno (si la marca la tiene) sobre la base. Production no tiene variante:
+ * sus identificadores son siempre los de la marca.
+ */
+function brandIdentity(brand, environment) {
+  const variant = (brand?.variants || {})[String(environment || "")] || null;
+  return {
+    variant: variant ? String(environment) : null,
+    appName: variant?.appName || brand.appName || brand.name,
+    bundleId: variant?.bundleId || brand.bundleId,
+    scheme: variant?.scheme || brand.scheme,
+    assetsDir: variant?.assetsDir || null,
+    googleServicesFile: variant?.googleServicesFile || "google-services.json",
+    sandboxBanner: variant && typeof variant.sandboxBanner === "boolean" ? variant.sandboxBanner : brand.sandboxBanner !== false,
+  };
+}
 
 const DEFAULT_BRAND = "the_worx";
 
@@ -259,4 +298,4 @@ function getBrand(brandId = process.env.APP_BRAND) {
   return brand;
 }
 
-module.exports = { BRANDS, DEFAULT_BRAND, getBrand };
+module.exports = { BRANDS, DEFAULT_BRAND, getBrand, brandIdentity };

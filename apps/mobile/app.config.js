@@ -1,7 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 
-const { getBrand } = require("./brands");
+const { getBrand, brandIdentity } = require("./brands");
 const { getForegroundForColor } = require("./brands/color");
 const { resolveApiConfig, resolveApiTimeout } = require("./brands/api-environment");
 
@@ -13,19 +13,26 @@ const brand = getBrand();
 // o un EXPO_PUBLIC_API_URL que no es el de esa marca y entorno.
 const apiConfig = resolveApiConfig({ brand });
 const apiTimeoutMs = resolveApiTimeout();
+// Nombre, identificadores, esquema, iconos y franja de esta marca en este
+// entorno. HDG Sandbox es otra app (brands/index.js, variants.sandbox);
+// Production y The Worx no tienen variante y salen como siempre.
+const identity = brandIdentity(brand, apiConfig.environment);
 
 const brandDir = "./assets/brands/" + brand.id;
 // Identificadores publicos de Firebase; se versiona. La clave privada de la
 // cuenta de servicio NO va aqui: esa se sube a EAS y queda fuera del repo.
-const googleServicesFile = brandDir + "/google-services.json";
+const googleServicesFile = brandDir + "/" + identity.googleServicesFile;
 const generatedIcon = brandDir + "/generated/icon.png";
 // Sin el google-services.json de la marca no hay Firebase: ni push en Android.
 const hasGoogleServices = fs.existsSync(path.join(__dirname, googleServicesFile));
 
-/** Ruta del asset si esta marca lo tiene; null si no, para poder caer atras. */
+/**
+ * Ruta del asset si esta marca lo tiene; null si no, para poder caer atras.
+ * Con variante (HDG Sandbox), primero el de su carpeta.
+ */
 function brandAsset(name) {
-  const relative = brandDir + "/" + name;
-  return fs.existsSync(path.join(__dirname, relative)) ? relative : null;
+  const candidates = [identity.assetsDir ? brandDir + "/" + identity.assetsDir + "/" + name : null, brandDir + "/" + name].filter(Boolean);
+  return candidates.find((relative) => fs.existsSync(path.join(__dirname, relative))) || null;
 }
 
 /**
@@ -99,7 +106,7 @@ module.exports = {
   expo: {
     // El nombre bajo el icono es el del producto ("My Worx Mail"), no el de la
     // empresa. Es nativo: cambiarlo pide un build, un OTA no lo renombra.
-    name: brand.appName || brand.name,
+    name: identity.appName,
     slug: brand.slug,
     // Los proyectos viven en la organizacion, no en la cuenta personal. Sin
     // esto EAS los busca donde no estan y falla el build.
@@ -110,7 +117,7 @@ module.exports = {
     version: "1.0.0",
     orientation: "portrait",
     icon: appIcon,
-    scheme: brand.scheme,
+    scheme: identity.scheme,
     // Actualizaciones OTA. La URL lleva dentro el proyecto, asi que se deriva
     // de la marca: escrita fija, los builds de HDG buscarian las
     // actualizaciones de The Worx.
@@ -125,7 +132,7 @@ module.exports = {
       : {}),
     userInterfaceStyle: "automatic",
     ios: {
-      bundleIdentifier: brand.bundleId,
+      bundleIdentifier: identity.bundleId,
       // La app solo cifra con HTTPS, que esta exento. Declararlo evita que App
       // Store Connect pregunte por la exportacion de cifrado en cada build y
       // la deje parada hasta responder.
@@ -138,7 +145,7 @@ module.exports = {
     },
     android: {
       ...appLinks.android,
-      package: brand.bundleId,
+      package: identity.bundleId,
       // Android compone el icono en dos capas. El símbolo va delante con
       // transparencia y el color sólido detrás; el gradiente del icono
       // completo no se reproduce aquí a propósito, porque la capa de fondo
@@ -226,7 +233,7 @@ module.exports = {
         tenantSlug: brand.tenantSlug,
         authLogo: brand.authLogo || "mark",
         name: brand.name,
-        appName: brand.appName || brand.name,
+        appName: identity.appName,
         shortName: brand.shortName || brand.name,
         primaryColor: brand.primaryColor,
         primaryForeground: brand.palette.onPrimary || getForegroundForColor(brand.primaryColor),
@@ -246,7 +253,7 @@ module.exports = {
         forwardingAutoCharge: brand.forwardingAutoCharge === true,
         // Franja naranja de Sandbox (components/common/sandbox-frame). HDG la
         // apaga; el aviso rojo de entornos cruzados no depende de esto.
-        sandboxBanner: brand.sandboxBanner !== false,
+        sandboxBanner: identity.sandboxBanner,
       },
     },
   },
