@@ -126,6 +126,7 @@
     },
     "hdg-testflight-sandbox": {
       "ios": {
+        "ascAppId": "6842699140",
         "appleTeamId": "3KX6P6C79Q"
       }
     },
