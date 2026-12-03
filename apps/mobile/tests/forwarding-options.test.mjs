@@ -395,10 +395,12 @@ test("una respuesta antigua no pisa la nueva, y se cotiza con las opciones del m
   const source = detail();
   assert.ok(/onSuccess: \(data, \{ generation, shippingOptions \}\) => \{\s*if \(generation !== quoteGeneration\.current\) return;/.test(source));
   assert.ok(/onError: \(error, \{ generation \}\) => \{\s*if \(generation !== quoteGeneration\.current\) return;/.test(source));
-  assert.ok(source.includes("quoteRates.mutate({ generation: quoteGeneration.current, shippingOptions: currentShippingOptions() });"));
+  assert.ok(source.includes("return quoteRates.mutateAsync({ generation: quoteGeneration.current, shippingOptions: currentShippingOptions() }).catch(() => {});"));
   assert.ok(source.includes("mailItemId,\n        shippingOptions,\n        destinationAddress"), "manda las opciones congeladas al pedir");
-  // Mientras se elige tarifa no se cambian las opciones.
-  assert.equal((source.match(/disabled=\{selectRate\.isPending\}/g) || []).length, 2);
+  // Checkout por pasos: las opciones solo se cambian en "details" y no mientras
+  // se cotiza; en "rates" la tarifa no se cambia mientras se elige.
+  assert.equal((source.match(/disabled=\{quoteRates\.isPending\}/g) || []).length, 3);
+  assert.ok(source.includes("onPress={() => (selectRate.isPending ? null : setSelectedRateId(rate.optionId))}"));
 });
 
 // ── Textos ───────────────────────────────────────────────────────────────────
@@ -582,7 +584,7 @@ test("409 al pagar: tarifa descartada y sin boton de pago hasta que llegue otra"
   assert.ok(/lock\.run\(async \(\) => \{\s*if \(quoteBlocked\) return;/.test(stripe), "ni una pulsacion pendiente paga");
   const zoho = read("../src/components/common/zoho-forward-payment-card.jsx");
   // collectPending (cobro del centro en curso, HDG) tambien bloquea; quoteBlocked sigue primero.
-  assert.ok(zoho.includes('const blocked = quoteBlocked || collectPending || ["review", "cancelled", "refunded"].includes(reading?.state);'));
+  assert.ok(zoho.includes('const blocked = !payAllowed || quoteBlocked || collectPending || ["review", "cancelled", "refunded"].includes(reading?.state);'));
   assert.ok(zoho.includes("lock.run(() => (quoteBlocked ? Promise.resolve() : mutation.mutateAsync(variables).catch(() => {})));"));
   assert.ok(/setInvalidQuoteKey\(paymentRateKey\(request\)\);\s*setInvoice\(null\);/.test(zoho), "la factura revisada se descarta");
 });

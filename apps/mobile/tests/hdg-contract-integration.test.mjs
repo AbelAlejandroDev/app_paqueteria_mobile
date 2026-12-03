@@ -170,11 +170,12 @@ test("reenvio demo: solo las acciones a true de ESA solicitud, con las rutas del
   };
   const actions = forwardDemoActions(request);
   assert.deepEqual(actions.map((a) => [a.label, a.path, a.body]), [
-    ["Simulate staff charge (approved)", "/client/app-review-demo/forwarding/cmfwd1/simulate-center-charge", { outcome: "APPROVED" }],
-    ["Simulate staff charge (declined)", "/client/app-review-demo/forwarding/cmfwd1/simulate-center-charge", { outcome: "DECLINED" }],
+    ["Simulate Successful Charge", "/client/app-review-demo/forwarding/cmfwd1/simulate-center-charge", { outcome: "APPROVED" }],
+    ["Simulate Failed Charge", "/client/app-review-demo/forwarding/cmfwd1/simulate-center-charge", { outcome: "DECLINED" }],
   ]);
   const declined = { ...request, appReviewDemo: { actions: { simulatePaymentMethodUpdate: true, simulateStaffRetry: true } } };
   assert.deepEqual(forwardDemoActions(declined).map((a) => a.path.split("/").pop()), ["simulate-payment-method-update", "simulate-staff-retry"]);
+  assert.deepEqual(forwardDemoActions(declined).map((a) => a.label), ["Update Demo Payment Method", "Simulate Staff Retry"]);
   const paid = { ...request, appReviewDemo: { actions: { simulateDispatch: true } } };
   assert.deepEqual(forwardDemoActions(paid).map((a) => a.label), ["Simulate Dispatch Confirmation"]);
   // Cliente real o solicitud que no es de reenvio: nada.
@@ -331,11 +332,11 @@ test("estados del reenvio con cobro del centro: textos del contrato; sin la opci
   const opts = { staffPrepared: true, centerCharges: true };
   assert.equal(
     describeForwardStage(forward("OPEN", { paymentStatus: "NOT_STARTED" }), opts).description,
-    "Your center is weighing your mail and calculating the final shipping cost."
+    "Our staff is preparing and weighing your mail. The final price is not set yet."
   );
   assert.equal(
     describeForwardStage(forward("OPEN", { paymentStatus: "READY_FOR_PAYMENT", quotedAmountCents: 201 }), { ...opts, staffCharge: { mode: "staff-charge", maxLabel: "$75.00" } }).description,
-    "Your center will charge your saved card up to $75.00. You will be notified."
+    "Your shipment has been prepared. Your authorized payment method will be charged by our staff (up to $75.00 per your authorization). You will be notified."
   );
   assert.match(
     describeForwardStage(forward("OPEN", { paymentStatus: "FAILED", quotedAmountCents: 201 }), opts).description,
@@ -345,12 +346,23 @@ test("estados del reenvio con cobro del centro: textos del contrato; sin la opci
     describeForwardStage(forward("PROCESSING", { paymentStatus: "PAID" }, { paymentBreakdown: { paidCents: 701 } }), opts).description,
     "Paid $7.01. Your center is preparing your shipment."
   );
+  assert.equal(describeForwardStage(forward("PROCESSING", { paymentStatus: "PAID" }), opts).title, "Payment successful");
+  // Rechazado con autorizacion que lo cubre: el personal reintenta, sin otra solicitud ni otra autorizacion.
+  const retry = describeForwardStage(forward("OPEN", { paymentStatus: "FAILED", quotedAmountCents: 201 }), { ...opts, staffCharge: { mode: "staff-charge", maxLabel: "$75.00" } });
+  assert.equal(retry.title, "Payment failed");
+  assert.equal(
+    retry.description,
+    "We could not charge your authorized payment method. Please ensure sufficient funds are available or update your payment method. Our staff will retry the payment."
+  );
+  assert.equal(retry.action, "update-payment");
   const label = describeForwardStage(forward("READY_TO_SHIP", { paymentStatus: "PAID", shipmentStatus: "LABEL_PURCHASED", trackingNumber: "DEMO1" }), opts);
   assert.deepEqual([label.title, label.description], ["Label ready", "Your shipment is ready to be dispatched."]);
   assert.equal(
     describeForwardStage(forward("COMPLETED", { shipmentStatus: "SHIPPED", trackingNumber: "DEMO1234567890" }), opts).description,
     "Forwarded with tracking DEMO1234567890."
   );
+  const dispatched = describeForwardStage(forward("COMPLETED", { shipmentStatus: "SHIPPED", trackingNumber: "DEMO1", quotedCarrier: "USPS", quotedService: "Ground Advantage" }), opts);
+  assert.deepEqual([dispatched.title, dispatched.description], ["Dispatched", "Forwarded with tracking DEMO1. Carrier: USPS · Ground Advantage."]);
   // The Worx (Stripe, sin centerCharges): como antes.
   assert.equal(describeForwardStage(forward("READY_TO_SHIP", { shipmentStatus: "LABEL_PURCHASED" })).title, "Label purchased");
   assert.match(read("src/app/(client)/mail-items/[id].jsx"), /centerCharges: forwardPaymentMode\(screenCapabilities\) === FORWARD_PAYMENT_ZOHO_HOSTED,/);

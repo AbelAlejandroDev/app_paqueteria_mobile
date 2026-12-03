@@ -143,6 +143,20 @@ export function forwardPaymentError(error) {
   const charged = data?.charged === false ? false : data?.charged === null ? null : undefined;
   const withCharged = (outcome) => (charged === undefined ? outcome : { ...outcome, charged, checkStatus: outcome.checkStatus || charged === null });
 
+  // HDG (contrato v2 §5.1): la carta la cobra el centro con la autorizacion.
+  // No se cobro ni cambio nada: refrescar la solicitud y mostrar su paso.
+  if (code === "FORWARDING_CHARGED_BY_CENTER") {
+    return {
+      kind: "charged-by-center",
+      retryable: false,
+      charged: false,
+      paymentAction: data?.paymentAction || null,
+      message:
+        (typeof data?.error === "string" && data.error.trim()) ||
+        "Your center will charge this forwarding with your authorization. No payment is needed from you now.",
+    };
+  }
+
   // Stripe, contrato nuevo: un solo intento vivo por envio.
   if (code === "FORWARDING_PAYMENT_BUSY") {
     return withCharged({

@@ -83,12 +83,12 @@ const FORWARD_ACTIONS = [
     key: "simulateCenterCharge",
     route: "simulate-center-charge",
     variants: [
-      { id: "charge-approved", label: "Simulate staff charge (approved)", body: { outcome: "APPROVED" } },
-      { id: "charge-declined", label: "Simulate staff charge (declined)", body: { outcome: "DECLINED" } },
+      { id: "charge-approved", label: "Simulate Successful Charge", body: { outcome: "APPROVED" } },
+      { id: "charge-declined", label: "Simulate Failed Charge", body: { outcome: "DECLINED" } },
     ],
   },
-  { key: "simulatePaymentMethodUpdate", route: "simulate-payment-method-update", variants: [{ id: "update-card", label: "Update demo payment method", body: {} }] },
-  { key: "simulateStaffRetry", route: "simulate-staff-retry", variants: [{ id: "staff-retry", label: "Simulate staff retry", body: {} }] },
+  { key: "simulatePaymentMethodUpdate", route: "simulate-payment-method-update", variants: [{ id: "update-card", label: "Update Demo Payment Method", body: {} }] },
+  { key: "simulateStaffRetry", route: "simulate-staff-retry", variants: [{ id: "staff-retry", label: "Simulate Staff Retry", body: {} }] },
   { key: "simulateDispatch", route: "simulate-dispatch", variants: [{ id: "dispatch", label: "Simulate Dispatch Confirmation", body: {} }] },
 ];
 
@@ -117,16 +117,19 @@ export function forwardDemoActions(request) {
   return out;
 }
 
+/** Acciones demo que simulan un paso del PERSONAL (no una aprobacion del cliente). */
+export const STAFF_SIMULATION_KEYS = Object.freeze(["simulateCenterCharge", "simulatePaymentMethodUpdate", "simulateStaffRetry", "simulateDispatch"]);
+
 /** El texto tras una accion demo de reenvio, con lo que devolvio el backend. */
 export function forwardDemoResultMessage(actionKey, data) {
   if (actionKey === "simulateDispatch") {
     if (data?.alreadyDispatched) return "This shipment was already dispatched.";
     return data?.trackingNumber ? "Forwarded with tracking " + data.trackingNumber + "." : "Your shipment was dispatched.";
   }
-  if (actionKey === "simulatePaymentMethodUpdate") return "The demo payment method was updated. Your center can try the charge again.";
+  if (actionKey === "simulatePaymentMethodUpdate") return "The demo payment method was updated. Our staff can now retry the charge.";
   const status = data?.paymentStatus || data?.payment?.paymentStatus;
   if (status === "PAID") return data?.alreadyPaid ? "This shipment was already paid." : "The charge was approved. Your label is ready.";
-  if (status === "FAILED") return "The charge was declined and nothing was charged. Update the payment method so your center can try again.";
+  if (status === "FAILED") return "The staff charge was declined and nothing was charged. Update the demo payment method so our staff can retry.";
   return "Done.";
 }
 

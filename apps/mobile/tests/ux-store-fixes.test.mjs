@@ -130,7 +130,13 @@ test("el modal: alto numerico, cuerpo desplazable, pie siempre visible y cierre 
 
 test("las hojas de reenvio pasan dirty y busy al modal", () => {
   assert.match(sheet(), /dirty=\{dirty\}\s*busy=\{pending\}/);
-  assert.match(detail(), /dirty=\{forwardDirty\}\s*busy=\{quoteRates\.isPending \|\| selectRate\.isPending\}/);
+  // Checkout de paquetes: con cambios solo en datos y tarifas; ocupado mientras
+  // se cotiza, se elige tarifa o se procesa el pago (lib/forward-checkout).
+  assert.ok(
+    detail().includes(
+      'dirty={(displayStep === "details" || displayStep === "rates") && forwardDirty}\n          busy={quoteRates.isPending || selectRate.isPending || (displayStep === "pay" && anyMutating)}'
+    )
+  );
 });
 
 // ── 3. Botones de direccion ────────────────────────────────────────────────
@@ -217,11 +223,13 @@ test("formulario con cambios: cerrar pregunta; sin cambios, se cierra sin pregun
 
 // ── 6. Cartas: lo prepara el centro ────────────────────────────────────────
 
-test("LETTER: se pide sin tarifa ni pago; el centro pesa y prepara ('Waiting for staff preparation')", () => {
+test("LETTER: se pide sin tarifa ni pago; el centro pesa y prepara ('Pending preparation')", () => {
   const letter = sheet();
   // El texto de cobro depende de la autorizacion real (lib/auto-charge-consent).
   assert.match(letter, /letterChargeExplanation\(/);
-  assert.match(letter, /Waiting for staff preparation/);
+  assert.match(letter, /Pending preparation\. Our staff will weigh and prepare your mail\./);
+  assert.match(letter, /Submit Forwarding Request/);
+  assert.doesNotMatch(letter, /Confirm & Pay/, "la carta no tiene importe: no se paga al pedirla");
   assert.doesNotMatch(letter, /forwarding\/quotes|prepare-payment|Review & Pay|Pay now/);
   // Sin importe cotizado no hay tarjeta de pago (la pieza la pinta solo con quotedAmountCents > 0).
   assert.match(detail(), /&& amount > 0/);
@@ -239,7 +247,8 @@ test("LARGE_ENVELOPE igual que LETTER: la hoja del centro, sin cotizar ni pagar;
   assert.equal(isStaffPreparedForward("PACKAGE"), false);
 
   const item = detail();
-  assert.match(item, /const staffPrepared = isStaffPreparedForward\(item\?\.type\);/);
+  // Contrato v2: item.forwardingFlow manda; sin el, por tipo.
+  assert.ok(item.includes('const staffPrepared = forwardingFlow?.flow ? forwardingFlow.flow === "STAFF_PREPARED" : isStaffPreparedForward(item?.type);'));
   assert.match(item, /const openForward = \(\) => \{\s*if \(staffPrepared\) \{/);
   assert.match(item, /\{isLetter \? "Forward Letter" : staffPrepared \? "Request Forwarding" : "Forward Item"\}/);
   // PACKAGE: el modal de tarifas de siempre.
@@ -282,7 +291,7 @@ test("backend que aun exige cotizacion (409 FORWARDING_QUOTE_REQUIRED): se pasa 
   for (const field of ["recipient", "address1", "address2", "city", "state", "zip", "phone", "trackingRequested"]) assert.match(prefill, new RegExp(field), field);
   assert.doesNotMatch(prefill, /insurance/i);
   // El detalle abre las tarifas con ese prefill y sin cotizacion vieja.
-  assert.match(detail(), /onQuoteRequired=\{\(prefill\) => \{\s*setLetterForwardOpen\(false\);\s*clearRates\(\);\s*setForwardForm\(\(current\) => \(\{ \.\.\.current, \.\.\.prefill \}\)\);\s*setForwardOpen\(true\);/);
+  assert.match(detail(), /onQuoteRequired=\{\(prefill\) => \{\s*setLetterForwardOpen\(false\);\s*clearRates\(\);\s*setForwardStep\("details"\);\s*setForwardForm\(\(current\) => \(\{ \.\.\.current, \.\.\.prefill \}\)\);\s*setForwardOpen\(true\);/);
 });
 
 test("LARGE_ENVELOPE pedido: 'Waiting for staff preparation' hasta que el centro cotiza; luego el pago lo dice el backend", () => {
@@ -318,7 +327,11 @@ test("estados del reenvio, con pago del cliente o iniciado por el centro (mismos
 });
 
 test("pago rechazado: accion clara para revisar el metodo de pago", () => {
-  assert.match(detail(), /stage\.action === "update-payment" \? \(\s*<Button variant="outline" className="mt-2" onPress=\{\(\) => router\.push\("\/billing"\)\}>\s*Review payment method/);
+  // HDG (el centro cobra): "Manage Payment Method"; The Worx, el texto de siempre.
+  assert.match(
+    detail(),
+    /stage\.action === "update-payment" \? \(\s*<Button variant="outline" className="mt-2" onPress=\{\(\) => router\.push\("\/billing"\)\}>\s*\{stageOptions\?\.centerCharges \? "Manage Payment Method" : "Review payment method"\}/
+  );
 });
 
 // ── 7. Precios: $2 dentro de Shipping & Handling ───────────────────────────

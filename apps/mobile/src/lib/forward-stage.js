@@ -23,6 +23,8 @@
  *   null             nada: esperar.
  */
 
+import { describePaymentActionStage, STAFF_RETRY_DECLINED_MESSAGE } from "./payment-action.js";
+
 const OPEN = ["OPEN", "PROCESSING", "IN_PROGRESS"];
 const LABEL_DONE = ["LABEL_PURCHASED", "CREATED"];
 const LABEL_IN_PROGRESS = ["PENDING_FULFILLMENT", "CREATING"];
@@ -37,6 +39,9 @@ const LABEL_IN_PROGRESS = ["PENDING_FULFILLMENT", "CREATING"];
  */
 export function describeForwardStage(request, { staffPrepared = false, staffCharge = null, centerCharges = false } = {}) {
   if (!request || request.type !== "FORWARD") return null;
+  // Contrato v2: con paymentAction, el paso lo dice el backend (HDG y demo).
+  const fromBackend = describePaymentActionStage(request);
+  if (fromBackend) return fromBackend;
   // Centro que cobra la tarjeta guardada (Zoho, HDG): los textos del contrato
   // HDG §B.4. Sin ello (The Worx, Stripe), los de siempre.
   if (centerCharges) {
@@ -157,10 +162,22 @@ export function labelStatusText(details) {
 const usd = (cents) =>
   new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(Number(cents) / 100);
 
+/** Texto del aviso de cobro rechazado con la autorizacion vigente (cartas de HDG). */
+export const STAFF_CHARGE_FAILED_MESSAGE = STAFF_RETRY_DECLINED_MESSAGE;
+
 /**
- * Los textos recomendados del contrato HDG §B.4 para un centro que cobra la
- * tarjeta guardada. Solo cambian las palabras: el estado sale igual del
- * backend. null para lo que no tiene texto propio (sigue la regla general).
+ * Los estados de un reenvio que cobra el centro (Zoho, HDG): cartas y sobres
+ * grandes que prepara el personal y paquetes pagados en la app. Solo cambian las
+ * palabras: el estado sale igual del backend. null para lo que no tiene texto
+ * propio (sigue la regla general).
+ *
+ *   Pending preparation   OPEN sin precio: el personal pesa y prepara.
+ *   Awaiting center charge READY_FOR_PAYMENT con autorizacion que lo cubre.
+ *   Charge in progress    PAYMENT_PENDING con autorizacion que lo cubre.
+ *   Payment failed        FAILED: actualizar el metodo de pago; con
+ *                         autorizacion, el personal reintenta.
+ *   Payment successful    PAID.
+ *   Label ready / Dispatched.
  */
 function describeCenterChargeStage(request, { staffPrepared, staffCharge }) {
   const status = String(request.status || "");
@@ -169,13 +186,17 @@ function describeCenterChargeStage(request, { staffPrepared, staffCharge }) {
   const payment = String(d.paymentStatus || "NOT_STARTED");
   const shipment = String(d.shipmentStatus || "NOT_CREATED");
   const quoted = Number(d.quotedAmountCents || 0) > 0 || Number(breakdown.totalCents || 0) > 0;
+  const centerCollects = staffPrepared && staffCharge?.mode === "staff-charge";
 
   if (status === "CANCELLED" || status === "REJECTED" || shipment === "DELIVERED" || shipment === "EXCEPTION") return null;
   if (shipment === "SHIPPED" || status === "COMPLETED") {
+    const carrier = [d.carrier || d.quotedCarrier, d.quotedService].filter(Boolean).join(" · ");
     return {
       key: "shipped",
-      title: "Shipped",
-      description: d.trackingNumber ? "Forwarded with tracking " + d.trackingNumber + "." : "Your center has dispatched this shipment.",
+      title: "Dispatched",
+      description:
+        (d.trackingNumber ? "Forwarded with tracking " + d.trackingNumber + "." : "Your center has dispatched this shipment.") +
+        (carrier ? " Carrier: " + carrier + "." : ""),
       tone: "emerald",
       action: null,
     };
@@ -187,7 +208,7 @@ function describeCenterChargeStage(request, { staffPrepared, staffCharge }) {
     const paid = Number(breakdown.paidCents ?? d.paymentAmount);
     return {
       key: "label-in-preparation",
-      title: "Payment confirmed",
+      title: "Payment successful",
       description: (Number.isFinite(paid) && paid > 0 ? "Paid " + usd(paid) + ". " : "") + "Your center is preparing your shipment.",
       tone: "emerald",
       action: null,
@@ -196,9 +217,10 @@ function describeCenterChargeStage(request, { staffPrepared, staffCharge }) {
   if (payment === "FAILED" && staffPrepared) {
     return {
       key: "payment-declined",
-      title: "Card declined",
-      description:
-        "The last payment attempt was not completed and nothing was charged. Update your payment method so your center can try again, or pay now.",
+      title: "Payment failed",
+      description: centerCollects
+        ? STAFF_CHARGE_FAILED_MESSAGE
+        : "The last payment attempt was not completed and nothing was charged. Update your payment method so your center can try again, or pay now.",
       tone: "rose",
       action: "update-payment",
     };
@@ -206,17 +228,29 @@ function describeCenterChargeStage(request, { staffPrepared, staffCharge }) {
   if (OPEN.includes(status) && !quoted && staffPrepared) {
     return {
       key: "staff-preparation",
-      title: "Waiting for staff preparation",
-      description: "Your center is weighing your mail and calculating the final shipping cost.",
+      title: "Pending preparation",
+      description: "Our staff is preparing and weighing your mail. The final price is not set yet.",
       tone: "sky",
       action: null,
     };
   }
-  if (OPEN.includes(status) && quoted && payment === "READY_FOR_PAYMENT" && staffCharge?.mode === "staff-charge") {
+  if (OPEN.includes(status) && quoted && payment === "READY_FOR_PAYMENT" && centerCollects) {
     return {
       key: "staff-charge",
-      title: "Your center will charge your saved card",
-      description: (staffCharge.maxLabel ? "Your center will charge your saved card up to " + staffCharge.maxLabel + ". " : "") + "You will be notified.",
+      title: "Awaiting center charge",
+      description:
+        "Your shipment has been prepared. Your authorized payment method will be charged by our staff" +
+        (staffCharge.maxLabel ? " (up to " + staffCharge.maxLabel + " per your authorization)" : "") +
+        ". You will be notified.",
+      tone: "sky",
+      action: null,
+    };
+  }
+  if (OPEN.includes(status) && quoted && payment === "PAYMENT_PENDING" && centerCollects) {
+    return {
+      key: "staff-charge-processing",
+      title: "Charge in progress",
+      description: "Our staff is charging your authorized payment method. You will be notified.",
       tone: "sky",
       action: null,
     };

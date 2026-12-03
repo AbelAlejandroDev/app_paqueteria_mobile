@@ -291,7 +291,7 @@ test("LETTER y LARGE_ENVELOPE: autorizacion valida y total <= maximo -> lo cobra
 test("maximo: igual entra; un centavo por encima, pago manual", () => {
   assert.equal(staffChargeDecision({ itemType: "LETTER", details: ready({ quotedAmountCents: 7000 }), consent: consentValid, feeCents: 500 }).mode, "staff-charge");
   const over = staffChargeDecision({ itemType: "LETTER", details: ready({ quotedAmountCents: 7001 }), consent: consentValid, feeCents: 500 });
-  assert.deepEqual(over, { mode: "manual", reason: "LIMIT_EXCEEDED" });
+  assert.deepEqual(over, { mode: "manual", reason: "LIMIT_EXCEEDED", totalCents: 7501, maxLabel: "$75.00 USD" });
 });
 
 test("recotizado: repricedAmount ?? quotedAmountCents, como el backend (acceptedRepricedAmount no cuenta)", () => {
@@ -329,8 +329,8 @@ test("moneda: los campos reales de forwardDetails (no hay `currency`); sin ningu
   assert.equal(decide({}).mode, "staff-charge", "sin moneda: el backend cobra en USD y vuelve a comprobarla");
 });
 
-test("otro estado: pago manual", () => {
-  for (const paymentStatus of ["NOT_STARTED", "RECONFIRMATION_REQUIRED", "PAYMENT_PENDING", "FAILED", "PAID"]) {
+test("otro estado: pago manual (PAYMENT_PENDING y FAILED siguen siendo del centro)", () => {
+  for (const paymentStatus of ["NOT_STARTED", "RECONFIRMATION_REQUIRED", "PAID", "AUTHENTICATION_REQUIRED"]) {
     assert.equal(staffChargeDecision({ itemType: "LETTER", details: ready({ paymentStatus }), consent: consentValid, feeCents: 500 }).reason, "STATUS", paymentStatus);
   }
 });
@@ -340,7 +340,7 @@ test("PACKAGE: nunca lo cobra el centro, aunque haya autorizacion", () => {
   assert.deepEqual(decision, { mode: "manual", reason: "NOT_ELIGIBLE" });
   // El hook ni consulta para PACKAGE ni fuera de Zoho.
   const hook = read("src/lib/use-auto-charge-consent.js");
-  assert.ok(hook.includes('const relevant = Boolean(details) && staffPrepared && paymentMode === FORWARD_PAYMENT_ZOHO_HOSTED && details.paymentStatus === "READY_FOR_PAYMENT";'));
+  assert.ok(hook.includes("Boolean(details) && staffPrepared && paymentMode === FORWARD_PAYMENT_ZOHO_HOSTED && STAFF_CHARGE_PAYMENT_STATUSES.includes(details.paymentStatus);"));
 });
 
 // ── Estados del pago en la app ──────────────────────────────────────────────
@@ -465,10 +465,16 @@ test("409 COLLECT_IN_PROGRESS / COLLECT_UNCONFIRMED: no reintentable, consultar 
 
 test("sin pagos duplicados: con cobro del centro no hay boton de pago; procesando, solo consultar", () => {
   const detail = read("src/app/(client)/mail-items/[id].jsx");
-  // Cobro del centro: solo "Pay now instead", y con confirmacion.
-  assert.ok(detail.includes(") : centerCharges ? ("));
-  assert.ok(detail.includes('"Pay now instead?"'));
-  assert.ok(detail.includes("Pay now instead"));
+  // Cobro del centro con autorizacion valida dentro del maximo: ni Review & Pay
+  // ni Pay now (lo cobra el personal); si se rechaza, Manage Payment Method.
+  const card = detail.slice(detail.indexOf("function ForwardPaymentCard("), detail.indexOf("function CheckoutRecap("));
+  const center = card.slice(card.indexOf("if (centerCharges) {"), card.indexOf("// Por que el pago es manual"));
+  assert.ok(center.length > 200);
+  assert.ok(!/Pay now|Review & Pay|ZohoForwardPaymentCard|StripeForwardPayment|prepare-payment/.test(center));
+  assert.ok(center.includes("Manage Payment Method"));
+  assert.ok(center.includes("STAFF_CHARGE_FAILED_MESSAGE"));
+  assert.ok(!detail.includes("Pay now instead"));
+  assert.ok(card.includes('const centerCharges = staffPrepared && decision?.mode === "staff-charge" && !needsAuthentication;'));
   assert.ok(detail.includes("waitingForCapabilities || deciding"), "mientras se decide, nada que pulsar");
   assert.ok(detail.includes('processing={staffPrepared && details.paymentStatus === "PAYMENT_PENDING"}'));
   assert.ok(detail.includes('declinedByCenter={staffPrepared && details.paymentStatus === "FAILED"}'));
@@ -505,13 +511,14 @@ test("pago manual en PAYMENT_PENDING: caducado/anulado se recupera, incierto que
 test("pago rechazado en la tarjeta: Update your card y pagar en la app", () => {
   const zoho = read("src/components/common/zoho-forward-payment-card.jsx");
   assert.ok(zoho.includes("useState(Boolean(declinedByCenter))"));
-  assert.ok(zoho.includes('{declinedByCenter ? "Pay in the app" : "Review payment"}'));
+  assert.ok(zoho.includes('{declinedByCenter ? "Pay in the app" : "Review & Pay"}'));
   assert.ok(/declinedByCenter && declined && zohoActions\.updateCard \? \(\s*<Button[^\n]*ZOHO_UPDATE_CARD_PATH/.test(zoho));
 });
 
 test("precio: solo Shipping & Handling, Mail Forwarding Fee y Total", () => {
   const detail = read("src/app/(client)/mail-items/[id].jsx");
-  assert.ok(detail.includes("chargeRows(decision.charge).map"));
+  // paymentBreakdown del backend; sin el, el desglose de la decision (mismos campos del backend).
+  assert.ok(detail.includes("paymentBreakdownRows(request.paymentBreakdown, formatMoneyFromCents) || chargeRows(decision.charge)"));
   const lib = read("src/lib/auto-charge-consent.js");
   assert.ok(!/handlingCents|carrierPostageCents|staffBreakdown\./.test(lib.replace(/\/\*[\s\S]*?\*\//g, "")), "el desglose interno nunca");
 });

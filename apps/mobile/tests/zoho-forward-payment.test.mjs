@@ -59,7 +59,8 @@ test("desglose para el cliente: Shipping & Handling (con la gestion dentro), Mai
   assert.deepEqual(paymentBreakdown(REVIEW), { shippingAndHandling: 1250, mailForwardingFee: 200, total: 1450, currency: "USD", invoiceNumber: "INV-000123" });
   const card = fs.readFileSync(path.join(root, "src/components/common/zoho-forward-payment-card.jsx"), "utf8");
   assert.doesNotMatch(card, /label="Handling"|label="Postage"|label="Surcharge"/);
-  assert.match(card, /chargeRows\(breakdown\)/);
+  // Desglose de lib/forward-checkout: paymentBreakdown del backend, o la factura si su total es otro.
+  assert.ok(card.includes("checkoutBreakdown({ request, invoice: invoice?.breakdown || null, quoteCharge, formatMoney: formatMoneyFromCents })"));
 });
 
 test("prepare-payment: factura abierta con su pagina, o pagado", () => {
@@ -275,8 +276,11 @@ test("prepare-payment solo dentro de mutaciones (acciones del cliente), nunca en
   for (const mutation of code.match(/useMutation\(\{[\s\S]*?\n  \}\);/g) || []) {
     assert.doesNotMatch(mutation, /\bretry\s*:/);
   }
-  // La tarjeta guardada solo se ofrece en revision (con la factura ya vista).
-  assert.ok(code.indexOf("allowSavedCard ? (") > code.indexOf("!invoice ? ("));
+  // Confirm & Pay solo con el desglose del backend ya a la vista (factura
+  // revisada o, en el checkout del modal, paymentBreakdown), nunca antes.
+  assert.ok(code.indexOf("{canConfirmSavedCard ? (") > code.indexOf("{summary.rows.map((row) => ("));
+  assert.ok(code.indexOf("{summary.rows.map((row) => (") > code.indexOf("!invoice && !checkout ? ("));
+  assert.ok(code.includes("const canConfirmSavedCard = allowSavedCard && !noCardOnFile && summary.totalCents !== null;"));
   // Abre el navegador del sistema; nunca un WebView.
   assert.match(code, /WebBrowser\.openBrowserAsync\(current\.paymentUrl\)/);
   assert.doesNotMatch(code, /WebView/);

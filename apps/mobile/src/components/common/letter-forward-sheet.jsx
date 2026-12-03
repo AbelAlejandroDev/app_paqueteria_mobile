@@ -30,12 +30,14 @@ import {
 } from "@/lib/address-verification";
 import { hasForwardFormChanges, isQuoteRequiredError, isStaffPreparedForward } from "@/lib/forward-form";
 import { MAIL_FORWARDING_FEE_LABEL, SHIPPING_AND_HANDLING_LABEL, TOTAL_LABEL } from "@/lib/price-display";
-import { letterChargeExplanation } from "@/lib/auto-charge-consent";
+import { consentErrorOutcome, describeConsent, isOfferAccepted, letterChargeExplanation } from "@/lib/auto-charge-consent";
 import { useAutoChargeConsent } from "@/lib/use-auto-charge-consent";
 import { useCapabilities } from "@/lib/use-capabilities";
 import { classifyForwardSubmitError, verifyForwardCreated } from "@/lib/forward-submit";
 import { createSingleFlight } from "@/lib/forward-payment";
 import AddressVerificationBadge from "@/components/common/address-verification-badge";
+import AutoChargeConsentOffer from "@/components/common/auto-charge-consent-offer";
+import { readPaymentAction } from "@/lib/payment-action";
 import { Button } from "@/components/ui/button";
 import { Field, Input } from "@/components/ui/input";
 import { confirmDiscard, Modal, Notice } from "@/components/ui/modal";
@@ -211,11 +213,16 @@ export default function LetterForwardSheet({ visible, onClose, mailItems, onComp
   const [insuranceRequested, setInsuranceRequested] = useState(false);
   const [insuredValue, setInsuredValue] = useState("");
   const [addressCheck, setAddressCheck] = useState(null);
-  // Cobro automatico (HDG): aqui solo se lee para una linea de contexto. Se
-  // acepta, se lee entero y se retira en Settings → Automatic Forwarding
-  // Charges; este formulario no tiene casillas de consentimiento.
+  // Cobro automatico (HDG). Con la autorizacion vigente, una linea con su
+  // maximo. Sin ella (o vencida, o de otro centro), la oferta del backend con su
+  // texto completo y una casilla OPCIONAL: si el cliente la marca, se guarda
+  // (PUT) antes de pedir el reenvio. Sin marcarla, el reenvio se pide igual y el
+  // cliente revisara y pagara el total en la app. Se retira en Settings.
   const autoCharge = useAutoChargeConsent({ enabled: visible });
   const consent = autoCharge.consent;
+  const consentOffer = autoCharge.enabled && autoCharge.query.isSuccess && consent.canGrant ? consent.offer : null;
+  const [acceptedOfferKey, setAcceptedOfferKey] = useState(null);
+  const consentChecked = isOfferAccepted(acceptedOfferKey, consentOffer);
   // Lo que paso con el envio si no llego un 201 (lib/forward-submit):
   //   { kind: "error", message, reference }   no se creo; se puede corregir.
   //   { kind: "uncertain" | "checking" }      no se sabe; no se deja pedir otra vez.
@@ -339,6 +346,24 @@ export default function LetterForwardSheet({ visible, onClose, mailItems, onComp
 
   const requestForward = useMutation({
     mutationFn: async () => {
+      // Autorizacion marcada en este formulario: se guarda antes y solo vale si
+      // el backend la confirma. Si no, no se pide el reenvio (el cliente decide).
+      if (consentChecked && consentOffer) {
+        let granted;
+        try {
+          granted = describeConsent(await autoCharge.grant.mutateAsync(consentOffer));
+        } catch (error) {
+          setAcceptedOfferKey(null);
+          throw Object.assign(new Error("CONSENT_NOT_SAVED"), { consentMessage: consentErrorOutcome(error).message });
+        }
+        if (!granted.valid) {
+          setAcceptedOfferKey(null);
+          throw Object.assign(new Error("CONSENT_NOT_SAVED"), {
+            consentMessage: "Your center didn't confirm the authorization. Review the current text and try again, or continue without it.",
+          });
+        }
+      }
+
       let destination = selectedAddress;
 
       // Una direccion nueva se guarda antes de usarla, para que la proxima vez
@@ -381,8 +406,14 @@ export default function LetterForwardSheet({ visible, onClose, mailItems, onComp
       });
       return response.data;
     },
-    onSuccess: () => finishCreated(),
+    // 201 { created, checkout }: checkout.paymentAction dice ya quien actua (contrato v2 §5).
+    onSuccess: (data) => finishCreated({ message: createdMessage(data) }),
     onError: (error) => {
+      // La autorizacion no se guardo: no se pidio nada. Todo lo escrito se conserva.
+      if (error?.message === "CONSENT_NOT_SAVED") {
+        setSubmitIssue({ kind: "error", message: error.consentMessage, reference: null, title: "Your authorization was not saved" });
+        return;
+      }
       // Si la direccion se guardo pero la peticion fallo, la lista ya la trae.
       queryClient.invalidateQueries({ queryKey: ["client-forward-immediate-preview"] });
 
@@ -434,10 +465,7 @@ export default function LetterForwardSheet({ visible, onClose, mailItems, onComp
   });
 
   /** Creado (201, o ya habia uno activo): se cierra y se ensena su estado. */
-  async function finishCreated({
-    title = "Forward requested",
-    message = "Waiting for staff preparation. Your center will weigh and pack it, and you will see the total before anything is charged.",
-  } = {}) {
+  async function finishCreated({ title = "Forwarding requested", message = createdMessage() } = {}) {
     setSubmitIssue(null);
     onClose();
     queryClient.invalidateQueries({ queryKey: ["client-forward-immediate-preview"] });
@@ -472,6 +500,15 @@ export default function LetterForwardSheet({ visible, onClose, mailItems, onComp
     } catch {
       setSubmitIssue({ kind: "uncertain" });
     }
+  }
+
+  /** Lo que pasa ahora, segun la autorizacion que el backend tiene (o acaba de confirmar). */
+  function createdMessage(data) {
+    const action = readPaymentAction(data?.checkout?.paymentAction);
+    const authorized = action?.consent ? action.consent.valid === true : consent.valid || consentChecked;
+    return authorized
+      ? "Pending preparation. Our staff will weigh and prepare your mail. Once the price is set, your authorized payment method will be charged within your authorization limit. Nothing has been charged now."
+      : "Pending preparation. Our staff will weigh and prepare your mail. Once the price is set, you will review and pay the total in the app. Nothing has been charged now.";
   }
 
   /** Settings → Automatic Forwarding Charges. Cierra la hoja (avisa si hay cambios). */
@@ -591,7 +628,7 @@ export default function LetterForwardSheet({ visible, onClose, mailItems, onComp
             Back
           </Button>
           <Button className="flex-1" loading={pending} disabled={!canSubmit || unresolved} onPress={submit}>
-            Request forward
+            Submit Forwarding Request
           </Button>
         </SheetActions>
       }
@@ -881,7 +918,16 @@ export default function LetterForwardSheet({ visible, onClose, mailItems, onComp
 
       {/* Cobro automatico: una linea y el enlace a Settings, donde se acepta,
           se lee entero y se retira. Aqui no se acepta nada. */}
-      {autoCharge.enabled && autoCharge.query.isSuccess ? (
+      {consentOffer ? (
+        // Opcional: sin marcarla el reenvio se pide igual (pago manual despues).
+        <AutoChargeConsentOffer
+          offer={consentOffer}
+          checked={consentChecked}
+          disabled={pending}
+          onToggle={() => setAcceptedOfferKey(consentChecked ? null : consentOffer.key)}
+          notice="Optional. Authorize it now so our staff can charge the final price when your shipment is ready, or leave it unchecked to review and pay it yourself."
+        />
+      ) : autoCharge.enabled && autoCharge.query.isSuccess ? (
         <AutoChargeHint consent={consent} disabled={pending} onOpenSettings={openChargeSettings} />
       ) : null}
 
@@ -940,7 +986,7 @@ function SubmitIssue({ issue, onCheckAgain }) {
   }
   return (
     <View className="gap-1 rounded-lg border border-rose-200 bg-rose-50 p-3" accessibilityLiveRegion="polite">
-      <Text className="font-brand-semibold text-sm leading-5 text-rose-900">Your forward was not requested</Text>
+      <Text className="font-brand-semibold text-sm leading-5 text-rose-900">{issue.title || "Your forward was not requested"}</Text>
       <Text className="font-brand text-sm leading-5 text-rose-900">{issue.message}</Text>
       {issue.reference ? <Text className="font-brand text-xs leading-4 text-rose-900/70">{issue.reference}</Text> : null}
     </View>

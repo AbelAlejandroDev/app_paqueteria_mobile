@@ -26,17 +26,25 @@ const axiosError = (status, data) => ({ response: { status, data } });
 
 // ── Formulario compacto ─────────────────────────────────────────────────────
 
-test("formulario compacto: sin bloque de autorizacion, sin casilla y sin PUT del consentimiento", () => {
+test("Forward Letter: autorizacion opcional dentro del formulario, solo si el backend la ofrece", () => {
   const source = code(sheet());
-  assert.ok(!source.includes("AutoChargeConsentOffer"), "el bloque grande no esta");
-  assert.ok(!source.includes("auto-charge-consent-offer"));
-  assert.ok(!/grant\.mutateAsync|revoke\.mutateAsync|grantConsentBody/.test(source), "el formulario no acepta ni retira nada");
-  assert.ok(!/consentAcceptedKey|consentChecked|isOfferAccepted/.test(source));
-  assert.ok(!/offer\.text|consent\.offer/.test(source), "no ensena el texto legal");
-  // Lo que si: direccion, Check Address, opciones, resumen y Request forward.
-  for (const piece of ["Check Address", "Add tracking", "Add insurance", "PendingPriceSummary", "Request forward"]) {
+  // La oferta del backend (texto completo, maximo y casilla), solo si se puede dar.
+  assert.ok(source.includes("const consentOffer = autoCharge.enabled && autoCharge.query.isSuccess && consent.canGrant ? consent.offer : null;"));
+  assert.ok(source.includes("<AutoChargeConsentOffer"));
+  // Nunca marcada al entrar; cambia la oferta y deja de estarlo.
+  assert.ok(source.includes("const [acceptedOfferKey, setAcceptedOfferKey] = useState(null);"));
+  assert.ok(source.includes("const consentChecked = isOfferAccepted(acceptedOfferKey, consentOffer);"));
+  // Solo con la casilla marcada se guarda, ANTES de pedir el reenvio, y solo vale si el backend la confirma.
+  const fn = source.slice(source.indexOf("const requestForward = useMutation({"), source.indexOf('await api.post("/client/service-requests"'));
+  assert.ok(fn.indexOf("if (consentChecked && consentOffer) {") >= 0);
+  assert.ok(fn.indexOf("autoCharge.grant.mutateAsync(consentOffer)") > fn.indexOf("if (consentChecked && consentOffer) {"));
+  assert.ok(fn.includes("if (!granted.valid) {"));
+  assert.ok(!/revoke.mutateAsync/.test(source), "el formulario no retira nada (eso es Settings)");
+  // Lo de siempre: direccion, Check Address, opciones, resumen y Submit Forwarding Request (sin pagar).
+  for (const piece of ["Check Address", "Add tracking", "Add insurance", "PendingPriceSummary", "Submit Forwarding Request"]) {
     assert.ok(source.includes(piece), piece);
   }
+  assert.ok(!/Confirm & Pay|prepare-payment|forwarding\/quotes/.test(source));
 });
 
 test("contexto breve: una linea con o sin autorizacion y el enlace a Settings", () => {
@@ -135,7 +143,7 @@ test("solicitud creada: la verificacion encuentra el reenvio activo de la pieza 
 
 test("la hoja: creado cierra y avisa; incierto comprueba; sin poder comprobar, no deja reenviar", () => {
   const source = sheet();
-  assert.ok(source.includes("onSuccess: () => finishCreated(),"));
+  assert.ok(source.includes("onSuccess: (data) => finishCreated({ message: createdMessage(data) }),"));
   assert.ok(/result\.outcome === "already-requested"\) \{\s*\/\/[\s\S]*?finishCreated\(/.test(source));
   assert.ok(/result\.outcome === "uncertain"\) \{[\s\S]*?checkIfCreated\(\);/.test(source));
   assert.ok(/if \(created\) \{\s*finishCreated\(\);/.test(source));
@@ -159,7 +167,7 @@ test("sin solicitudes duplicadas: candado, boton bloqueado sin resultado y la di
 
 test("se conservan direccion y opciones tras un error: nada se reinicia en onError", () => {
   const source = sheet();
-  const onError = source.slice(source.indexOf("onError: (error) => {\n      // Si la direccion"), source.indexOf("/** Creado (201"));
+  const onError = source.slice(source.indexOf("onError: (error) => {\n      // La autorizacion no se guardo"), source.indexOf("/** Creado (201"));
   assert.ok(onError.length > 100);
   assert.ok(!/setDraft\(|setTrackingRequested\(|setInsuranceRequested\(|setInsuredValue\(|setSelectedAddressId\(|setStep\(/.test(onError));
 });

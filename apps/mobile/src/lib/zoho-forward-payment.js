@@ -92,6 +92,8 @@ export function interpretPrepareResponse(data) {
     paymentUrl,
     expiresAt: data?.expiresAt || null,
     reused: data?.reused === true,
+    // Cuenta demo de App Review: lo marca el backend (`demo: true`); el pago es simulado.
+    demo: data?.demo === true,
     breakdown: paymentBreakdown(data),
     autoCharge: autoChargeOutcome(data?.autoCharge),
   };

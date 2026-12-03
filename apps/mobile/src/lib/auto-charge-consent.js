@@ -269,17 +269,27 @@ export function estimatedForwardCharge(details, feeCents) {
 /**
  * Si el cliente puede esperar al cobro del centro en vez de Review & Pay.
  *
- * Solo en READY_FOR_PAYMENT, para cartas y sobres grandes, con autorizacion
- * valida y el total estimado dentro del maximo efectivo. En cualquier otro caso
- * (sin autorizacion, por encima del maximo, sin total, otra moneda, otro tipo)
- * se queda el pago manual de siempre.
+ * Para cartas y sobres grandes, con autorizacion valida y el total dentro del
+ * maximo efectivo, en los estados en que el cobro es del centro:
+ *   READY_FOR_PAYMENT  el centro va a cobrar la tarjeta autorizada;
+ *   PAYMENT_PENDING    el cobro esta en curso;
+ *   FAILED             el cobro se rechazo: el cliente actualiza el metodo de
+ *                      pago y el centro reintenta (no se pide otra autorizacion
+ *                      ni otra solicitud).
+ * En cualquier otro caso (sin autorizacion, vencida o retirada, por encima del
+ * maximo, sin total, otra moneda, otro tipo) se queda el pago manual.
+ *
+ * El total es el del backend (`paymentBreakdown.totalCents`, contrato HDG
+ * §B.3) cuando viene; solo sin el se usa la suma de los campos del backend.
  *
  * @returns {{ mode: "staff-charge", totalCents, maxCents, maxLabel, charge } | { mode: "manual", reason }}
  */
-export function staffChargeDecision({ itemType, details, consent, feeCents }) {
+export const STAFF_CHARGE_PAYMENT_STATUSES = Object.freeze(["READY_FOR_PAYMENT", "PAYMENT_PENDING", "FAILED"]);
+
+export function staffChargeDecision({ itemType, details, consent, feeCents, breakdown = null }) {
   const d = details || {};
   if (!isStaffPreparedForward(itemType)) return { mode: "manual", reason: "NOT_ELIGIBLE" };
-  if (d.paymentStatus !== "READY_FOR_PAYMENT") return { mode: "manual", reason: "STATUS" };
+  if (!STAFF_CHARGE_PAYMENT_STATUSES.includes(d.paymentStatus)) return { mode: "manual", reason: "STATUS" };
   if (!consent?.valid || consent.effectiveMaxCents === null) return { mode: "manual", reason: "NOT_AUTHORIZED" };
   // forwardDetails no trae `currency`: la del cobro es, como en el backend
   // (currencyForPayment), la aceptada, la recotizada o la cotizada. Sin
@@ -289,15 +299,30 @@ export function staffChargeDecision({ itemType, details, consent, feeCents }) {
   if (detailsCurrency && detailsCurrency.toUpperCase() !== String(consent.currency).toUpperCase()) {
     return { mode: "manual", reason: "CURRENCY_MISMATCH" };
   }
-  const charge = estimatedForwardCharge(d, feeCents);
+  const charge = backendCharge(breakdown) || estimatedForwardCharge(d, feeCents);
   if (charge.total === null) return { mode: "manual", reason: "TOTAL_UNKNOWN" };
-  if (charge.total > consent.effectiveMaxCents) return { mode: "manual", reason: "LIMIT_EXCEEDED" };
+  if (charge.total > consent.effectiveMaxCents) {
+    // Por encima del maximo autorizado: lo paga el cliente. Se dice cual es el maximo.
+    return { mode: "manual", reason: "LIMIT_EXCEEDED", totalCents: charge.total, maxLabel: consent.effectiveMaxLabel };
+  }
   return {
     mode: "staff-charge",
     totalCents: charge.total,
     maxCents: consent.effectiveMaxCents,
     maxLabel: consent.effectiveMaxLabel,
     charge,
+  };
+}
+
+/** El total y su desglose tal como los da `paymentBreakdown`; null sin total. */
+function backendCharge(breakdown) {
+  if (!breakdown || typeof breakdown !== "object") return null;
+  const total = centsOrNull(breakdown.totalCents);
+  if (total === null || total <= 0) return null;
+  return {
+    shippingAndHandling: centsOrNull(breakdown.shippingAndHandlingCents),
+    mailForwardingFee: centsOrNull(breakdown.mailForwardingFeeCents),
+    total,
   };
 }
 

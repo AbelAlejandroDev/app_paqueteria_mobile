@@ -91,8 +91,10 @@ export default function AppReviewDemoActions({ item, availableActions, serviceRe
     });
   }
 
+  let staffSimulation = false;
   for (const request of serviceRequests || []) {
     for (const action of forwardDemoActions(request)) {
+      staffSimulation = true;
       actions.push({
         id: "forward:" + request.id + ":" + action.id,
         label: action.label,
@@ -132,6 +134,13 @@ export default function AppReviewDemoActions({ item, availableActions, serviceRe
           {notice || "Demo account: these steps simulate what your center does. Nothing real is charged, shipped or picked up."}
         </CardSubheading>
       </View>
+      {staffSimulation ? (
+        // El revisor no aprueba otra vez el cobro: simula lo que haria el personal.
+        <CardSubheading>
+          Staff simulation: these buttons simulate what our staff does with your forwarding request (charging your authorized payment
+          method, retrying it and dispatching). You are not approving a new payment.
+        </CardSubheading>
+      ) : null}
       {actions.map((action) => (
         <Button
           key={action.id}

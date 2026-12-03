@@ -41,7 +41,29 @@ import {
   verifyDraftFromForwardForm,
 } from "@/lib/forward-form";
 import { chargeFromForwardDetails, chargeFromRate, chargeRows, paymentBreakdownRows, SHIPPING_AND_HANDLING_LABEL } from "@/lib/price-display";
-import { describeForwardStage, labelStatusText, latestForwardRequest } from "@/lib/forward-stage";
+import { describeForwardStage, labelStatusText, latestForwardRequest, STAFF_CHARGE_FAILED_MESSAGE } from "@/lib/forward-stage";
+import {
+  canGoBack,
+  checkoutBreakdown,
+  checkoutPaymentState,
+  checkoutRequestId,
+  checkoutTitle,
+  destinationLines,
+  pendingPackageCheckout,
+} from "@/lib/forward-checkout";
+import { createSingleFlight } from "@/lib/forward-payment";
+import {
+  centerActs,
+  clientCanPay,
+  describePaymentActionStage,
+  notReadyForQuoteError,
+  notReadyForQuoteMessage,
+  paymentProcessing,
+  readForwardingFlow,
+  readPaymentAction,
+  receiptLines,
+  requestFromCheckout,
+} from "@/lib/payment-action";
 import {
   buildShippingOptions,
   describeForwardingOptionsError,
@@ -151,6 +173,8 @@ function ForwardSummaryCard({ request, stageOptions }) {
   // Desglose del backend (paymentBreakdown, contrato HDG §B.3): se usa tal cual.
   // Sin el (backend anterior), las lineas de siempre.
   const breakdown = paymentBreakdownRows(request.paymentBreakdown, formatMoneyFromCents);
+  // Pagado: el comprobante del backend (paymentBreakdown.receipt) en lugar de las lineas sueltas.
+  const receipt = receiptLines(request.paymentBreakdown, { formatMoney: formatMoneyFromCents, formatDate });
 
   return (
     <DetailCard className="gap-1.5 p-5">
@@ -167,10 +191,17 @@ function ForwardSummaryCard({ request, stageOptions }) {
           </>
         )}
         <SummaryLine label="Payment" value={details.paymentStatus ? formatStatusDisplay(details.paymentStatus) : null} />
-        <SummaryLine label="Paid at" value={details.paidAt ? formatDate(details.paidAt) : null} />
-        <SummaryLine label="Label" value={label} />
-        <SummaryLine label="Tracking" value={details.trackingNumber || null} />
+        {receipt ? null : (
+          <>
+            <SummaryLine label="Paid at" value={details.paidAt ? formatDate(details.paidAt) : null} />
+            <SummaryLine label="Label" value={label} />
+            <SummaryLine label="Tracking" value={details.trackingNumber || null} />
+          </>
+        )}
       </View>
+      {receipt ? (
+        receipt.map((line) => <SummaryLine key={line.label} label={line.label} value={line.value} />)
+      ) : null}
       {breakdown ? (
         <View className="mt-2 gap-1 rounded-lg border border-border bg-background p-3" accessibilityLabel="Price breakdown">
           {breakdown.map((row) => (
@@ -188,7 +219,13 @@ function ForwardSummaryCard({ request, stageOptions }) {
       ) : null}
       {stage.action === "update-payment" ? (
         <Button variant="outline" className="mt-2" onPress={() => router.push("/billing")}>
-          Review payment method
+          {stageOptions?.centerCharges ? "Manage Payment Method" : "Review payment method"}
+        </Button>
+      ) : null}
+      {/* Pagado (centro con Zoho): la factura o el comprobante estan en Billing. */}
+      {stageOptions?.centerCharges && details.paymentStatus === "PAID" ? (
+        <Button variant="outline" className="mt-2" onPress={() => router.push("/billing")}>
+          View invoice in Billing
         </Button>
       ) : null}
     </DetailCard>
@@ -281,8 +318,38 @@ function ToggleRow({ label, description, value, onValueChange, disabled = false 
   );
 }
 
+/** Filas de un desglose (paymentBreakdownRows / chargeRows), con el total destacado. */
+function BreakdownBox({ rows, label = "Price breakdown" }) {
+  if (!rows?.length) return null;
+  return (
+    <View className="gap-1 rounded-lg border border-border bg-background p-3" accessibilityLabel={label}>
+      {rows.map((row) => (
+        <View
+          key={row.label}
+          className={row.strong ? "mt-1 flex-row items-center justify-between gap-3 border-t border-border pt-2" : "flex-row items-center justify-between gap-3"}
+        >
+          <Text className={row.strong ? "text-sm font-medium text-foreground" : "text-sm text-muted-foreground"}>{row.label}</Text>
+          <Text className={row.strong ? "text-base font-semibold text-foreground" : "text-sm text-foreground"}>
+            {row.text || (row.cents != null ? formatMoneyFromCents(row.cents) : "Pending")}
+          </Text>
+        </View>
+      ))}
+    </View>
+  );
+}
+
 /**
- * Cobro del reenvio de un paquete.
+ * Cobro del reenvio de una pieza, desde el detalle.
+ *
+ * Paquetes: es la RECUPERACION del checkout del modal (modal cerrado, sin
+ * conexion, pago rechazado, autenticacion interrumpida, app cerrada). La
+ * solicitud ya existe: aqui solo se paga, nunca se crea otra.
+ *
+ * Cartas y sobres grandes de HDG (los prepara el centro): con autorizacion
+ * valida y el total dentro del maximo, el cobro es del personal y aqui no hay
+ * Review & Pay ni Pay now; si se rechaza, "Manage Payment Method" y el personal
+ * reintenta. Sin autorizacion, por encima del maximo o con el banco pidiendo
+ * autenticacion, el pago manual de siempre.
  *
  * Como se paga lo dice GET /client/capabilities (forwarding.checkout y
  * forwarding.methods). Stripe y Zoho son flujos distintos, cada uno en su
@@ -299,40 +366,157 @@ function ForwardPaymentCard({ request, mailItemId, onRefresh, staffCharge = null
   const waitingForCapabilities = !capabilities.known && capabilities.isLoading;
 
   // Cobro iniciado por el centro (cartas y sobres grandes de HDG con Zoho;
-  // lib/auto-charge-consent). PACKAGE y The Worx no traen nada aqui: igual que antes.
+  // lib/auto-charge-consent). PACKAGE y The Worx no traen nada aqui.
   const staffPrepared = Boolean(staffCharge?.staffPrepared) && mode === FORWARD_PAYMENT_ZOHO_HOSTED;
-  const [payNowInstead, setPayNowInstead] = useState(false);
   const deciding = staffPrepared && staffCharge?.loading;
-  const centerCharges = staffPrepared && staffCharge?.decision?.mode === "staff-charge" && !payNowInstead;
   const decision = staffCharge?.decision;
+  const centerCharges = staffPrepared && decision?.mode === "staff-charge" && !needsAuthentication;
 
-  const confirmPayNow = () => {
-    Alert.alert(
-      "Pay now instead?",
-      "Your center is set to charge your saved card for this shipment. If you pay now, review the total and pay it yourself.",
-      [
-        { text: "Keep automatic charge", style: "cancel" },
-        { text: "Pay now", onPress: () => setPayNowInstead(true) },
-      ]
+  // ── Contrato v2: paymentAction dice quien actua y que puede hacer el cliente ──
+  const action = readPaymentAction(request.paymentAction);
+  if (action) {
+    const rows = paymentBreakdownRows(request.paymentBreakdown, formatMoneyFromCents);
+    const stage = describePaymentActionStage(request);
+    const isCheckout = action.flow === "CLIENT_CHECKOUT";
+    const authorizeButton = action.clientActions.authorizeAutoCharge ? (
+      <Button variant="outline" className="mt-2" onPress={() => router.push("/settings/forwarding-charges")}>
+        Authorize automatic charges
+      </Button>
+    ) : null;
+
+    if (!clientCanPay(action)) {
+      // Cobra el centro, el cobro esta en curso o el cliente solo puede
+      // actualizar su metodo de pago: ningun boton de pago.
+      return (
+        <NoticeCard tone={stage?.tone || "sky"} title={stage?.title || "Forward Payment"} description={stage?.description || null}>
+          <BreakdownBox rows={rows} />
+          {centerActs(action) && action.consent?.valid && action.consent.maxAmountCents ? (
+            <Text className="mt-1 font-brand text-[12px] leading-4 text-ink/60">
+              {"Covered by your automatic charge authorization (up to " +
+                formatMoneyFromCents(action.consent.maxAmountCents) +
+                " per shipment). There is nothing else to do. You can withdraw the authorization in Settings."}
+            </Text>
+          ) : null}
+          {action.clientActions.updatePaymentMethod ? (
+            <Button className="mt-2" onPress={() => router.push("/billing")}>
+              Manage Payment Method
+            </Button>
+          ) : null}
+          {authorizeButton}
+          {/* Pagandose: solo consultar el estado, nunca otro pago. */}
+          {paymentProcessing(action) && mode === FORWARD_PAYMENT_ZOHO_HOSTED ? (
+            <ZohoForwardPaymentCard key="processing" request={request} capabilities={capabilities} onRefresh={onRefresh} processing payAllowed={false} />
+          ) : null}
+        </NoticeCard>
+      );
+    }
+
+    // Paga el cliente (paquete pendiente, o carta sin autorizacion, por encima
+    // del maximo, con autenticacion del banco o con el precio cambiado).
+    return (
+      <NoticeCard
+        tone="amber"
+        title={isCheckout ? "Complete payment" : stage?.title || "Forward Payment"}
+        description={isCheckout ? "Your shipping rate is selected. Finish the payment to create your label." : stage?.description || null}
+      >
+        <SummaryLine label="Carrier" value={details.quotedCarrier} />
+        <SummaryLine label="Service" value={details.quotedService} />
+        {isCheckout ? null : <BreakdownBox rows={rows} />}
+        {authorizeButton}
+        {waitingForCapabilities ? (
+          <Button className="mt-3" loading disabled>
+            Review & Pay
+          </Button>
+        ) : mode === FORWARD_PAYMENT_ZOHO_HOSTED ? (
+          <ZohoForwardPaymentCard
+            key={"pay-" + action.step}
+            request={request}
+            capabilities={capabilities}
+            onRefresh={onRefresh}
+            // Paquete: Review & Pay con el desglose del backend, sin llamar a nada al abrir.
+            checkout={isCheckout}
+            declinedByCenter={!isCheckout && action.step === "PAYMENT_FAILED"}
+          />
+        ) : mode === FORWARD_PAYMENT_STRIPE_CHECKOUT ? (
+          <StripeForwardPayment request={request} mailItemId={mailItemId} capabilities={capabilities} onRefresh={onRefresh} />
+        ) : (
+          <Notice tone="amber" className="mt-2">
+            We could not load the payment options for your account. Pull down to refresh.
+          </Notice>
+        )}
+      </NoticeCard>
     );
-  };
+  }
+
+  // ── Sin paymentAction (backend anterior o The Worx): lo de antes ──
+  if (centerCharges) {
+    const failed = details.paymentStatus === "FAILED";
+    const rows = paymentBreakdownRows(request.paymentBreakdown, formatMoneyFromCents) || chargeRows(decision.charge);
+    if (failed) {
+      // Rechazado con la autorizacion vigente: el cliente no vuelve a pedir el
+      // reenvio ni a autorizar nada; actualiza el metodo de pago y el personal reintenta.
+      return (
+        <NoticeCard tone="rose" title="Payment failed" description={STAFF_CHARGE_FAILED_MESSAGE}>
+          <BreakdownBox rows={rows} />
+          <Button className="mt-2" onPress={() => router.push("/billing")}>
+            Manage Payment Method
+          </Button>
+        </NoticeCard>
+      );
+    }
+    const processing = details.paymentStatus === "PAYMENT_PENDING";
+    return (
+      <NoticeCard
+        tone="sky"
+        title={processing ? "Charge in progress" : "Awaiting center charge"}
+        description={
+          processing
+            ? "Our staff is charging your authorized payment method. You will be notified."
+            : "Your shipment has been prepared. Your authorized payment method will be charged by our staff."
+        }
+      >
+        <BreakdownBox rows={rows} />
+        <Text className="mt-1 font-brand text-[12px] leading-4 text-ink/60">
+          {"Covered by your automatic charge authorization (up to " + decision.maxLabel + " per shipment). There is nothing else to do. You can withdraw the authorization in Settings."}
+        </Text>
+      </NoticeCard>
+    );
+  }
+
+  // Por que el pago es manual en una carta o sobre grande (lo que dijo el backend).
+  const manualReason =
+    staffPrepared && decision?.mode === "manual"
+      ? decision.reason === "LIMIT_EXCEEDED"
+        ? "This shipment costs more than your authorized maximum" + (decision.maxLabel ? " of " + decision.maxLabel : "") + ". Review and pay it in the app."
+        : decision.reason === "NOT_AUTHORIZED"
+          ? "There is no active automatic charge authorization for this shipment. Review and pay it in the app."
+          : null
+      : null;
 
   const description = needsAuthentication
     ? "Your bank asked to verify this payment."
-    : centerCharges
-      ? "Your center will charge your saved card (up to " + decision.maxLabel + "). You will be notified."
-      : staffPrepared && details.paymentStatus === "FAILED"
-        ? "Card declined: update your card or pay in the app."
-        : staffPrepared && details.paymentStatus === "PAYMENT_PENDING"
-          ? "Payment processing."
-          : "Forwarding rate selected, payment pending.";
+    : staffPrepared && details.paymentStatus === "FAILED"
+      ? "The last payment attempt was not completed and nothing was charged. Update your payment method or pay in the app."
+      : staffPrepared && details.paymentStatus === "PAYMENT_PENDING"
+        ? "Payment processing."
+        : staffPrepared
+          ? "Your center prepared this shipment. Review the total and pay to create the label."
+          : "Your shipping rate is selected. Finish the payment to create your label.";
 
   return (
-    <NoticeCard tone={centerCharges ? "sky" : "amber"} title="Forward Payment" description={description}>
+    <NoticeCard tone="amber" title={staffPrepared ? "Forward Payment" : "Complete payment"} description={description}>
       <SummaryLine label="Carrier" value={details.quotedCarrier} />
       <SummaryLine label="Service" value={details.quotedService} />
-      <SummaryLine label={SHIPPING_AND_HANDLING_LABEL} value={formatMoneyFromCents(details.quotedAmountCents)} />
+      {request.paymentBreakdown ? null : (
+        <SummaryLine label={SHIPPING_AND_HANDLING_LABEL} value={formatMoneyFromCents(details.quotedAmountCents)} />
+      )}
       <SummaryLine label="Payment" value={formatStatusDisplay(details.paymentStatus)} />
+
+      {manualReason ? (
+        <Notice tone="amber" className="mt-2">
+          {manualReason}
+        </Notice>
+      ) : null}
 
       {needsAuthentication ? (
         <Notice tone="amber" className="mt-2">
@@ -342,24 +526,8 @@ function ForwardPaymentCard({ request, mailItemId, onRefresh, staffCharge = null
 
       {waitingForCapabilities || deciding ? (
         <Button className="mt-3" loading disabled>
-          Pay now
+          Review & Pay
         </Button>
-      ) : centerCharges ? (
-        // Autorizacion valida y total estimado dentro del maximo: sin Review &
-        // Pay. Lo cobra el centro; pagar uno mismo queda como alternativa.
-        <View className="mt-2 gap-2">
-          <View className="gap-1 rounded-lg border border-border bg-background p-3">
-            {chargeRows(decision.charge).map((row) => (
-              <SummaryLine key={row.label} label={row.label} value={row.cents != null ? formatMoneyFromCents(row.cents) : null} />
-            ))}
-          </View>
-          <Text className="font-brand text-[12px] leading-4 text-ink/60">
-            Nothing is charged until your center confirms the total. You can withdraw the authorization in Settings.
-          </Text>
-          <Button variant="outline" onPress={confirmPayNow}>
-            Pay now instead
-          </Button>
-        </View>
       ) : mode === FORWARD_PAYMENT_STRIPE_CHECKOUT ? (
         <StripeForwardPayment request={request} mailItemId={mailItemId} capabilities={capabilities} onRefresh={onRefresh} />
       ) : mode === FORWARD_PAYMENT_ZOHO_HOSTED ? (
@@ -371,6 +539,8 @@ function ForwardPaymentCard({ request, mailItemId, onRefresh, staffCharge = null
           onRefresh={onRefresh}
           processing={staffPrepared && details.paymentStatus === "PAYMENT_PENDING"}
           declinedByCenter={staffPrepared && details.paymentStatus === "FAILED"}
+          // Paquete: se retoma en Review & Pay con el desglose del backend.
+          checkout={!staffPrepared}
         />
       ) : mode === FORWARD_PAYMENT_UNKNOWN ? (
         // Sin capacidades no se adivina el proveedor: ni Stripe ni Zoho.
@@ -386,6 +556,134 @@ function ForwardPaymentCard({ request, mailItemId, onRefresh, staffCharge = null
         </Notice>
       ) : null}
     </NoticeCard>
+  );
+}
+
+/** Comprobante de un reenvio pagado (receiptLines). */
+function ReceiptBox({ lines }) {
+  if (!lines?.length) return null;
+  return (
+    <View className="gap-1 rounded-lg border border-border bg-card p-3" accessibilityLabel="Payment receipt">
+      {lines.map((line) => (
+        <SummaryLine key={line.label} label={line.label} value={line.value} />
+      ))}
+    </View>
+  );
+}
+
+/** Destino (y servicio) del checkout, en pocas lineas. */
+function CheckoutRecap({ lines, carrier = "" }) {
+  if (!lines?.length && !carrier) return null;
+  return (
+    <View className="gap-0.5 rounded-lg border border-border bg-card p-3" accessibilityLabel="Shipment summary">
+      {carrier ? (
+        <Text className="font-brand text-[13px] text-ink">
+          <Text className="font-brand-semibold">Service: </Text>
+          {carrier}
+        </Text>
+      ) : null}
+      {lines?.length ? (
+        <Text className="font-brand text-[13px] leading-5 text-ink">
+          <Text className="font-brand-semibold">Ship to: </Text>
+          {lines.join(", ")}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+/**
+ * Paso Review & Pay del checkout de paquetes, dentro del modal. Con Zoho (HDG),
+ * el desglose es el `paymentBreakdown` de la solicitud (no se llama a nada al
+ * entrar) y el boton es "Confirm & Pay $X" con la tarjeta guardada; la pagina
+ * segura del proveedor queda como alternativa (no en la cuenta demo). Con
+ * Stripe (The Worx), su Checkout de siempre.
+ */
+function ForwardCheckoutPayment({ request, mailItemId, quoteCharge, onRefresh }) {
+  const capabilities = useCapabilities();
+  const mode = forwardPaymentMode(capabilities);
+  const state = checkoutPaymentState(request);
+  // Contrato v2: solo se paga si el backend lo deja (paymentAction.clientActions).
+  const action = readPaymentAction(request.paymentAction);
+  const payAllowed = !action || clientCanPay(action);
+
+  if (!capabilities.known && capabilities.isLoading) return <Skeleton className="h-40 w-full" />;
+
+  return (
+    <View className="gap-2">
+      {state === "authentication" ? (
+        <Notice tone="amber">Your bank needs you to confirm this payment. Finish it on the secure page.</Notice>
+      ) : null}
+      {state === "failed" ? (
+        <Notice tone="rose">The last payment attempt did not go through and nothing was charged. Update your payment method or try again.</Notice>
+      ) : null}
+
+      {mode === FORWARD_PAYMENT_ZOHO_HOSTED ? (
+        <ZohoForwardPaymentCard
+          request={request}
+          capabilities={capabilities}
+          onRefresh={onRefresh}
+          checkout
+          quoteCharge={quoteCharge}
+          payAllowed={payAllowed}
+          processing={paymentProcessing(action)}
+        />
+      ) : mode === FORWARD_PAYMENT_STRIPE_CHECKOUT ? (
+        <>
+          <BreakdownBox rows={checkoutBreakdown({ request, quoteCharge, formatMoney: formatMoneyFromCents }).rows} />
+          <StripeForwardPayment request={request} mailItemId={mailItemId} capabilities={capabilities} onRefresh={onRefresh} />
+        </>
+      ) : mode === FORWARD_PAYMENT_UNKNOWN ? (
+        <View className="gap-2">
+          <Notice tone="amber">We could not load the payment options for your account.</Notice>
+          <Button variant="outline" onPress={() => capabilities.refetch()}>
+            Try again
+          </Button>
+        </View>
+      ) : (
+        <Notice tone="amber">Online payments are not available for this account. Please contact your center.</Notice>
+      )}
+    </View>
+  );
+}
+
+/**
+ * Resultado del checkout: solo con PAID del backend. La etiqueta la compra el
+ * backend despues del pago; el detalle se vuelve a pedir mientras tanto
+ * (shouldPollForLabel), asi que la etiqueta y el tracking aparecen aqui solos.
+ */
+function CheckoutResult({ request }) {
+  const details = request.forwardDetails || {};
+  const rows = paymentBreakdownRows(request.paymentBreakdown, formatMoneyFromCents);
+  const label = labelStatusText(details);
+  // Comprobante del backend (paymentBreakdown.receipt, contrato v2 §3.2).
+  const receipt = receiptLines(request.paymentBreakdown, { formatMoney: formatMoneyFromCents, formatDate });
+  if (receipt) {
+    return (
+      <>
+        <Notice tone="emerald">Payment confirmed.</Notice>
+        <ReceiptBox lines={receipt} />
+        <BreakdownBox rows={rows} />
+        <Text className="text-xs leading-4 text-muted-foreground">Your invoice and payment are in Billing. The item details show the label and tracking.</Text>
+      </>
+    );
+  }
+
+  return (
+    <>
+      <Notice tone="emerald">
+        {label === "Purchased" ? "Payment confirmed. Your label is ready." : "Payment confirmed. We're creating your shipping label."}
+      </Notice>
+      <View className="gap-1 rounded-lg border border-border bg-card p-3">
+        <SummaryLine label="Carrier" value={[details.quotedCarrier, details.quotedService].filter(Boolean).join(" · ") || null} />
+        {rows ? null : <SummaryLine label="Paid" value={paidAmountLabel(details)} />}
+        <SummaryLine label="Paid at" value={details.paidAt ? formatDate(details.paidAt) : null} />
+        <SummaryLine label="Label" value={label || "Being created"} />
+        <SummaryLine label="Tracking" value={details.trackingNumber || "Available once the label is ready"} />
+      </View>
+      <BreakdownBox rows={rows} />
+      <Text className="text-xs leading-4 text-muted-foreground">Your invoice and payment are in Billing. The item details show the label and tracking.</Text>
+    </>
   );
 }
 
@@ -482,6 +780,24 @@ function ActionsCard({ item, mailItemId, availableActions, scanNotice, supportEm
   const queryClient = useQueryClient();
   const [noticeService, setNoticeService] = useState(null);
 
+  // Checkout de paquetes en el mismo modal (lib/forward-checkout):
+  // "details" -> "rates" -> "pay" -> "done". `checkoutId` es la solicitud que
+  // creo quotes/select; desde ahi ya no se vuelve atras (otra tarifa seria
+  // otra solicitud) y el pago se puede retomar desde el detalle.
+  const [forwardStep, setForwardStep] = useState("details");
+  const [checkoutId, setCheckoutId] = useState(null);
+  // La cotizacion elegida (tarifa + immediateForwardFeeCents del backend), solo
+  // para el resumen si la solicitud aun no trae paymentBreakdown.
+  const [checkoutQuoteCharge, setCheckoutQuoteCharge] = useState(null);
+  // `checkout` de quotes/select (contrato v2 §4): la solicitud con su desglose y
+  // su paymentAction, para pintar Review & Pay antes de que llegue la pieza.
+  const [checkoutSnapshot, setCheckoutSnapshot] = useState(null);
+  // Contra la doble pulsacion en el mismo fotograma: dos POST de cotizar o de
+  // elegir tarifa no salen nunca.
+  const [quoteLock] = useState(createSingleFlight);
+  const [selectLock] = useState(createSingleFlight);
+  const anyMutating = useIsMutating() > 0;
+
   const [forwardForm, setForwardForm] = useState(EMPTY_FORWARD);
   const [forwardQuoteId, setForwardQuoteId] = useState("");
   const [forwardRates, setForwardRates] = useState([]);
@@ -501,8 +817,13 @@ function ActionsCard({ item, mailItemId, availableActions, scanNotice, supportEm
   const [quotedOptions, setQuotedOptions] = useState(null);
 
   const isLetter = item?.type === "LETTER";
-  // Cartas y sobres grandes los prepara el centro (lib/forward-form); los paquetes cotiza el cliente.
-  const staffPrepared = isStaffPreparedForward(item?.type);
+  // Como se reenvia la pieza: item.forwardingFlow del backend (contrato v2
+  // §3.3); sin el, por tipo (cartas y sobres grandes los prepara el centro).
+  const forwardingFlow = readForwardingFlow(item);
+  const staffPrepared = forwardingFlow?.flow ? forwardingFlow.flow === "STAFF_PREPARED" : isStaffPreparedForward(item?.type);
+  // Paquete sin peso o medidas registrados: no se puede cotizar todavia.
+  const notReadyMessage =
+    !staffPrepared && forwardingFlow?.readyForQuote === false ? notReadyForQuoteMessage(forwardingFlow.missingFields) || "This package can't be quoted yet. You'll be notified when it's ready to forward." : null;
   // Seguro adicional: lo dice capabilities.forwarding.insurance (paquetes y
   // sobres grandes solo si el backend lo autoriza; lib/forwarding-options).
   const capabilities = useCapabilities();
@@ -583,7 +904,34 @@ function ActionsCard({ item, mailItemId, availableActions, scanNotice, supportEm
     clearRates();
     setAddressCheck(null);
     setForwardForm(EMPTY_FORWARD);
+    setForwardStep("details");
+    setCheckoutId(null);
+    setCheckoutQuoteCharge(null);
+    setCheckoutSnapshot(null);
     setForwardOpen(false);
+  };
+
+  // La solicitud del checkout, siempre la de la ultima respuesta del backend.
+  const checkoutRequest = checkoutId
+    ? (Array.isArray(item?.serviceRequests) ? item.serviceRequests : []).find((r) => r?.id === checkoutId) ||
+      (checkoutSnapshot?.id === checkoutId ? checkoutSnapshot : null)
+    : null;
+  const checkoutState = checkoutRequest ? checkoutPaymentState(checkoutRequest) : null;
+  // "done" solo cuando el backend dice PAID: nunca por la respuesta de un boton.
+  const displayStep = forwardStep === "pay" && checkoutState === "paid" ? "done" : forwardStep;
+
+  // Pagado: lo que cambia con el pago (Billing, avisos, panel) se vuelve a pedir.
+  const refreshedAfterPaid = useRef(null);
+  useEffect(() => {
+    if (displayStep !== "done" || !checkoutId || refreshedAfterPaid.current === checkoutId) return;
+    refreshedAfterPaid.current = checkoutId;
+    invalidateRequestRelatedQueries(queryClient);
+  }, [displayStep, checkoutId, queryClient]);
+
+  /** Lleva el modal a Review & Pay con una solicitud que ya existe (sin crear otra). */
+  const enterCheckout = (id) => {
+    setCheckoutId(id);
+    setForwardStep("pay");
   };
 
   /**
@@ -691,6 +1039,8 @@ function ActionsCard({ item, mailItemId, availableActions, scanNotice, supportEm
       setRatesEnvironment(data?.environment || "");
       setQuoteEmpty(result.empty);
       setQuotedOptions(result.rates.length ? shippingOptions : null);
+      // Con tarifas, paso 2. Sin ellas se queda en los datos, con la explicacion.
+      if (result.rates.length) setForwardStep("rates");
     },
     onError: (error, { generation }) => {
       if (generation !== quoteGeneration.current) return;
@@ -700,6 +1050,13 @@ function ActionsCard({ item, mailItemId, availableActions, scanNotice, supportEm
       setImmediateFeeCents(0);
       setRatesEnvironment("");
       setQuotedOptions(null);
+      // 422 MAIL_ITEM_NOT_READY_FOR_QUOTE: faltan peso o medidas (contrato v2 §3.3).
+      const notReady = notReadyForQuoteError(error);
+      if (notReady) {
+        setQuoteEmpty(null);
+        Alert.alert("Not ready to forward yet", notReady);
+        return;
+      }
       const outcome = describeForwardingOptionsError(error, undefined, { itemType: item?.type });
       // Sin tarifas para estas opciones: estado vacio con la explicacion.
       if (outcome.kind === "no-compatible-rates" || outcome.kind === "insurance-unavailable") {
@@ -720,19 +1077,44 @@ function ActionsCard({ item, mailItemId, availableActions, scanNotice, supportEm
       });
       return response.data;
     },
-    onSuccess: async () => {
-      Alert.alert("Rate selected", "Your forwarding request was created.");
+    onSuccess: async (data) => {
+      // La solicitud ya existe: Review & Pay en el mismo modal, con la pieza
+      // recien leida (paymentBreakdown, estado del pago).
+      const quoteCharge = selectedRate ? chargeFromRate(selectedRate, immediateFeeCents) : null;
+      setCheckoutSnapshot(requestFromCheckout(data));
+      const fresh = await onRefresh?.();
+      invalidateRequestRelatedQueries(queryClient);
+      const id = checkoutRequestId(data, fresh?.data?.item?.serviceRequests);
+      if (id) {
+        setCheckoutQuoteCharge(quoteCharge);
+        enterCheckout(id);
+        return;
+      }
+      // Sin la solicitud a la vista (no deberia pasar): se cierra y se paga desde el detalle.
       setForwardOpen(false);
-      await onRefresh?.();
+      Alert.alert("Rate selected", "Your forwarding request was created. You can finish the payment from the item details.");
     },
-    onError: (error) => {
+    onError: async (error) => {
       const outcome = describeForwardingOptionsError(error, "Unable to select forwarding rate", { itemType: item?.type });
       // 409: la cotizacion ya no vale. Se borra para que no se pueda seguir con ella.
       if (outcome.kind === "quote-invalid" || outcome.kind === "no-compatible-rates" || outcome.kind === "insurance-unavailable") {
         clearRates();
+        setForwardStep("details");
         // describeForwardingOptionsError ya trae el texto de cada caso (opciones o cotizacion caducada).
         Alert.alert("Get new rates", outcome.message);
         return;
+      }
+      // Sin respuesta (o el servidor dice que ya hay una): la solicitud pudo
+      // crearse. Se lee la pieza y, si hay un reenvio esperando pago, se sigue
+      // con ese: nunca se crea otro.
+      if (!error?.response || error.response.status === 409) {
+        const fresh = await onRefresh?.();
+        const pending = pendingPackageCheckout(fresh?.data?.item?.serviceRequests);
+        if (pending?.id) {
+          setCheckoutQuoteCharge(selectedRate ? chargeFromRate(selectedRate, immediateFeeCents) : null);
+          enterCheckout(pending.id);
+          return;
+        }
       }
       Alert.alert("Could not select rate", outcome.message);
     },
@@ -786,10 +1168,11 @@ function ActionsCard({ item, mailItemId, availableActions, scanNotice, supportEm
   /** Exactamente lo elegido por el cliente (lib/forwarding-options). */
   const currentShippingOptions = () => buildShippingOptions({ itemType: item?.type, ...forwardForm, insurance: insuranceCaps });
 
-  const getRates = () => {
-    if (!forwardFormIsValid()) return;
-    quoteRates.mutate({ generation: quoteGeneration.current, shippingOptions: currentShippingOptions() });
-  };
+  const getRates = () =>
+    quoteLock.run(() => {
+      if (quoteRates.isPending || !forwardFormIsValid()) return null;
+      return quoteRates.mutateAsync({ generation: quoteGeneration.current, shippingOptions: currentShippingOptions() }).catch(() => {});
+    });
 
   const continueWithRate = () => {
     if (!forwardQuoteId || !selectedRateId) {
@@ -802,10 +1185,12 @@ function ActionsCard({ item, mailItemId, availableActions, scanNotice, supportEm
     const rate = forwardRates.find((entry) => entry.optionId === selectedRateId);
     if (!quotedOptions || JSON.stringify(quotedOptions) !== JSON.stringify(options) || !rateMatchesOptions(rate, options)) {
       clearRates();
+      setForwardStep("details");
       Alert.alert("Get new rates", QUOTE_INVALID_MESSAGE);
       return;
     }
-    selectRate.mutate();
+    // Una sola solicitud aunque se pulse dos veces.
+    selectLock.run(() => (selectRate.isPending ? null : selectRate.mutateAsync().catch(() => {})));
   };
 
   /** "Turn on Add Tracking": solo cuando el cliente lo pulsa, y no cotiza solo. */
@@ -831,7 +1216,7 @@ function ActionsCard({ item, mailItemId, availableActions, scanNotice, supportEm
    * asi que la rejilla se arma con los que haya.
    */
   const forwardAction = actions.canRequestForward ? (
-    <ActionButton variant="primary" icon={Truck} disabled={anyPending} onPress={openForward}>
+    <ActionButton variant="primary" icon={Truck} disabled={anyPending || Boolean(notReadyMessage)} onPress={openForward}>
       {isLetter ? "Forward Letter" : staffPrepared ? "Request Forwarding" : "Forward Item"}
     </ActionButton>
   ) : null;
@@ -900,6 +1285,8 @@ function ActionsCard({ item, mailItemId, availableActions, scanNotice, supportEm
               </ProgressNotice>
             ) : null}
 
+            {notReadyMessage && actions.canRequestForward ? <Notice tone="amber">{notReadyMessage}</Notice> : null}
+
             <ActionGrid primary={primaryAction} secondary={secondaryActions} />
 
             {actions.canRejectAssignment ? (
@@ -958,205 +1345,265 @@ function ActionsCard({ item, mailItemId, availableActions, scanNotice, supportEm
 
         <Modal
           visible={forwardOpen}
-          // Cerrar sin querer no borra nada: el formulario se queda para la
-          // proxima vez. "Discard" (si hay cambios) es lo que lo vacia.
-          onClose={() => (forwardDirty ? discardForward() : setForwardOpen(false))}
-          dirty={forwardDirty}
-          busy={quoteRates.isPending || selectRate.isPending}
-          title="Request Forwarding"
-          description="Set the destination, choose tracking or insurance, and get the shipping rates."
-          footer={
-            <Button
-              variant="outline"
-              disabled={quoteRates.isPending || selectRate.isPending}
-              onPress={() => (forwardDirty ? confirmDiscard(discardForward) : setForwardOpen(false))}
-            >
-              Cancel
-            </Button>
+          // Datos y tarifas: cerrar sin querer no borra nada; "Discard" (si hay
+          // cambios) es lo que lo vacia. Review & Pay y resultado: la solicitud
+          // ya existe y se queda; el pago se puede terminar desde el detalle.
+          onClose={() => {
+            if (displayStep === "pay" || displayStep === "done") discardForward();
+            else if (forwardDirty) discardForward();
+            else setForwardOpen(false);
+          }}
+          dirty={(displayStep === "details" || displayStep === "rates") && forwardDirty}
+          busy={quoteRates.isPending || selectRate.isPending || (displayStep === "pay" && anyMutating)}
+          title={checkoutTitle(displayStep)}
+          description={
+            displayStep === "details"
+              ? "Step 1 of 3 · Set the destination and options, then get the shipping rates."
+              : displayStep === "rates"
+                ? "Step 2 of 3 · Choose how to ship it."
+                : displayStep === "pay"
+                  ? "Step 3 of 3 · Check the total and pay to create your label."
+                  : "Your payment was confirmed by your center."
           }
-        >
-          {savedAddresses.length > 1 ? (
-            <Field label="Select Another Address">
-              <Select
-                value=""
-                onValueChange={(id) => applySavedAddress(savedAddresses.find((address) => address.id === id))}
-                options={savedAddresses.map((address) => [address.id, [address.name, address.addressLine1, address.city].filter(Boolean).join(" · ")])}
-                placeholder="Choose a saved address"
-                title="Saved addresses"
-              />
-            </Field>
-          ) : null}
-
-          {hasDefaultAddress ? (
-            <View className="gap-2 rounded-lg border border-border bg-card p-3">
-              <Text className="font-brand-bold text-[12px] uppercase tracking-wider text-ink/60">Your default address</Text>
-              <View>
-                <Text className="font-brand-semibold text-[14px] text-ink">{defaultAddress.name}</Text>
-                <Text className="font-brand text-[13px] leading-5 text-ink/70">
-                  {[
-                    defaultAddress.addressLine1,
-                    defaultAddress.addressLine2,
-                    [defaultAddress.city, [defaultAddress.state, defaultAddress.zip].filter(Boolean).join(" ")].filter(Boolean).join(", "),
-                  ]
-                    .filter(Boolean)
-                    .join("\n")}
-                </Text>
-              </View>
-              <Button variant="outline" size="sm" disabled={anyPending} onPress={useDefaultAddress}>
-                Use this address
-              </Button>
-              {!String(defaultAddress.phone || "").trim() ? (
-                <Notice tone="amber">This address has no phone number. Add one below: the carrier needs it for the label.</Notice>
-              ) : null}
-              {!isAddressUsableForForwarding(defaultAddress) ? (
-                <Notice tone="amber">{describeAddressVerification(defaultAddress.verification).hint}</Notice>
-              ) : null}
-            </View>
-          ) : addressesQuery.isError ? (
-            <Notice tone="amber">We could not load your saved addresses. You can enter the address below.</Notice>
-          ) : addressesQuery.isSuccess ? (
-            <Notice tone="sky">Set Address: you have no saved forwarding address yet. Enter it below.</Notice>
-          ) : addressesQuery.isLoading ? (
-            <Skeleton className="h-24 w-full" />
-          ) : null}
-
-          <Field label="Recipient">
-            <Input value={forwardForm.recipient} onChangeText={(value) => onQuoteField("recipient", value)} />
-          </Field>
-          <Field label="Address line 1">
-            <Input value={forwardForm.address1} onChangeText={(value) => onQuoteField("address1", value)} />
-          </Field>
-          <Field label="Address line 2 (optional)">
-            <Input value={forwardForm.address2} onChangeText={(value) => onQuoteField("address2", value)} />
-          </Field>
-          <Field label="City">
-            <Input value={forwardForm.city} onChangeText={(value) => onQuoteField("city", value)} />
-          </Field>
-          <Field label="State">
-            <Select
-              value={forwardForm.state}
-              onValueChange={(value) => onQuoteField("state", value)}
-              options={US_STATES}
-              placeholder="Select state"
-              title="State"
-            />
-          </Field>
-          <Field label="ZIP">
-            <Input value={forwardForm.zip} onChangeText={(value) => onQuoteField("zip", value)} keyboardType="number-pad" />
-          </Field>
-          <Field label="Recipient phone">
-            <Input value={forwardForm.phone} onChangeText={(value) => onQuoteField("phone", value)} keyboardType="phone-pad" />
-          </Field>
-
-          {/* Check Address: validacion del backend. El formulario no se toca;
-              solo la correccion sugerida, si el cliente la elige. */}
-          <View className="gap-2 rounded-lg border border-border bg-card p-3">
-            <Button
-              variant="outline"
-              loading={checkAddress.isPending}
-              disabled={!forwardFieldsFilled || checkAddress.isPending || anyPending}
-              onPress={() => checkAddress.mutate()}
-            >
-              Check Address
-            </Button>
-            {checkAddress.isPending ? (
-              <Text className="text-sm leading-5 text-muted-foreground">Validating address…</Text>
-            ) : addressValidated ? (
-              <Notice tone="emerald">Address validated. The carrier recognises it.</Notice>
-            ) : addressCheck ? (
-              <Notice tone="rose">{addressCheck.reason || "The carrier does not recognise this address. Correct it before forwarding."}</Notice>
-            ) : (
-              <Text className="text-xs leading-4 text-muted-foreground">Fill in the address above, then check it with the carrier.</Text>
-            )}
-            {suggestedAddress ? (
-              <View className="gap-2 rounded-lg border border-sky-200 bg-sky-50 p-3">
-                <Text className="text-sm font-semibold text-sky-900">The carrier suggests</Text>
-                <Text className="text-sm leading-5 text-sky-900">
-                  {[
-                    suggestedAddress.addressLine1,
-                    suggestedAddress.addressLine2,
-                    [suggestedAddress.city, [suggestedAddress.state, suggestedAddress.zip].filter(Boolean).join(" ")].filter(Boolean).join(", "),
-                  ]
-                    .filter(Boolean)
-                    .join("\n")}
-                </Text>
-                <Button variant="outline" size="sm" disabled={anyPending} onPress={useSuggestedAddress}>
-                  Use suggested address
+          footer={
+            displayStep === "details" ? (
+              <View className="flex-row gap-3">
+                <Button
+                  variant="outline"
+                  className="flex-1"
+                  disabled={quoteRates.isPending}
+                  onPress={() => (forwardDirty ? confirmDiscard(discardForward) : setForwardOpen(false))}
+                >
+                  Cancel
+                </Button>
+                <Button className="flex-1" loading={quoteRates.isPending} disabled={!forwardFieldsFilled || anyPending} onPress={getRates}>
+                  Get Rates
                 </Button>
               </View>
-            ) : null}
-          </View>
-
-          <View className="gap-3">
-            {/* Las dos empiezan apagadas y solo las cambia el cliente: las
-                tarifas de abajo son las de lo que tenga elegido. */}
-            <ToggleRow
-              label="Add tracking"
-              description="Show only shipping services that include tracking."
-              value={forwardForm.trackingRequested}
-              disabled={selectRate.isPending}
-              onValueChange={(value) => onQuoteField("trackingRequested", value)}
-            />
-            {insuranceAllowed ? (
-              <>
-                <ToggleRow
-                  label="Add insurance"
-                  description={
-                    "Adds insurance for the declared value ($" +
-                    INSURED_VALUE_MIN_USD +
-                    "–$" +
-                    INSURED_VALUE_MAX_USD.toLocaleString("en-US") +
-                    "). Only available with tracked services."
-                  }
-                  value={forwardForm.insuranceRequested}
-                  disabled={selectRate.isPending}
-                  onValueChange={(value) => onQuoteField("insuranceRequested", value)}
-                />
-                {forwardForm.insuranceRequested ? (
-                  <Field
-                    label={
-                      "Declared value (USD, $" + INSURED_VALUE_MIN_USD + "–$" + INSURED_VALUE_MAX_USD.toLocaleString("en-US") + ")"
-                    }
-                  >
-                    <Input
-                      value={forwardForm.insuredValue}
-                      onChangeText={(value) => onQuoteField("insuredValue", value)}
-                      keyboardType="decimal-pad"
-                      placeholder="100.00"
-                    />
-                  </Field>
-                ) : null}
-              </>
+            ) : displayStep === "rates" ? (
+              <View className="flex-row gap-3">
+                <Button
+                  variant="outline"
+                  className="flex-1"
+                  disabled={!canGoBack(displayStep, selectRate.isPending)}
+                  onPress={() => setForwardStep("details")}
+                >
+                  Back
+                </Button>
+                <Button className="flex-1" loading={selectRate.isPending} disabled={!selectedRateId || anyPending} onPress={continueWithRate}>
+                  Continue
+                </Button>
+              </View>
+            ) : displayStep === "pay" ? (
+              <Button variant="outline" disabled={anyMutating} onPress={discardForward}>
+                Pay later
+              </Button>
             ) : (
-              // Paquetes y sobres grandes: el seguro adicional no se contrata. Se ve, pero no
-              // se puede pedir, y no se dice que el valor declarado asegure nada.
-              <ToggleRow
-                label="Add insurance"
-                description={insuranceUnavailableMessage(item?.type)}
-                value={false}
-                disabled
-                onValueChange={() => {}}
-              />
-            )}
-          </View>
+              <Button onPress={discardForward}>Done</Button>
+            )
+          }
+        >
+          {displayStep === "details" ? (
+            <>
+              {savedAddresses.length > 1 ? (
+                <Field label="Select Another Address">
+                  <Select
+                    value=""
+                    onValueChange={(id) => applySavedAddress(savedAddresses.find((address) => address.id === id))}
+                    options={savedAddresses.map((address) => [address.id, [address.name, address.addressLine1, address.city].filter(Boolean).join(" · ")])}
+                    placeholder="Choose a saved address"
+                    title="Saved addresses"
+                  />
+                </Field>
+              ) : null}
 
-          <View className="gap-3 rounded-lg border border-border bg-background p-3">
-            <View className="flex-row items-center justify-between gap-3">
-              <View className="min-w-0 flex-1">
-                <Text className="text-sm font-medium text-foreground">Shipping rates</Text>
-                <Text className="text-xs text-muted-foreground">Each price is Shipping &amp; Handling for the address and options above. The total, with the Mail Forwarding Fee, is shown below. Changing any option clears the rates.</Text>
-                {ratesEnvironment === "sandbox" ? (
-                  <Text className="mt-1 text-xs font-medium text-amber-900">
-                    Test mode: these are sandbox rates. Any label created is a test label and will not ship.
-                  </Text>
+              {hasDefaultAddress ? (
+                <View className="gap-2 rounded-lg border border-border bg-card p-3">
+                  <Text className="font-brand-bold text-[12px] uppercase tracking-wider text-ink/60">Your default address</Text>
+                  <View>
+                    <Text className="font-brand-semibold text-[14px] text-ink">{defaultAddress.name}</Text>
+                    <Text className="font-brand text-[13px] leading-5 text-ink/70">
+                      {[
+                        defaultAddress.addressLine1,
+                        defaultAddress.addressLine2,
+                        [defaultAddress.city, [defaultAddress.state, defaultAddress.zip].filter(Boolean).join(" ")].filter(Boolean).join(", "),
+                      ]
+                        .filter(Boolean)
+                        .join("\n")}
+                    </Text>
+                  </View>
+                  <Button variant="outline" size="sm" disabled={anyPending} onPress={useDefaultAddress}>
+                    Use this address
+                  </Button>
+                  {!String(defaultAddress.phone || "").trim() ? (
+                    <Notice tone="amber">This address has no phone number. Add one below: the carrier needs it for the label.</Notice>
+                  ) : null}
+                  {!isAddressUsableForForwarding(defaultAddress) ? (
+                    <Notice tone="amber">{describeAddressVerification(defaultAddress.verification).hint}</Notice>
+                  ) : null}
+                </View>
+              ) : addressesQuery.isError ? (
+                <Notice tone="amber">We could not load your saved addresses. You can enter the address below.</Notice>
+              ) : addressesQuery.isSuccess ? (
+                <Notice tone="sky">Set Address: you have no saved forwarding address yet. Enter it below.</Notice>
+              ) : addressesQuery.isLoading ? (
+                <Skeleton className="h-24 w-full" />
+              ) : null}
+
+              <Field label="Recipient">
+                <Input value={forwardForm.recipient} onChangeText={(value) => onQuoteField("recipient", value)} />
+              </Field>
+              <Field label="Address line 1">
+                <Input value={forwardForm.address1} onChangeText={(value) => onQuoteField("address1", value)} />
+              </Field>
+              <Field label="Address line 2 (optional)">
+                <Input value={forwardForm.address2} onChangeText={(value) => onQuoteField("address2", value)} />
+              </Field>
+              <Field label="City">
+                <Input value={forwardForm.city} onChangeText={(value) => onQuoteField("city", value)} />
+              </Field>
+              <Field label="State">
+                <Select
+                  value={forwardForm.state}
+                  onValueChange={(value) => onQuoteField("state", value)}
+                  options={US_STATES}
+                  placeholder="Select state"
+                  title="State"
+                />
+              </Field>
+              <Field label="ZIP">
+                <Input value={forwardForm.zip} onChangeText={(value) => onQuoteField("zip", value)} keyboardType="number-pad" />
+              </Field>
+              <Field label="Recipient phone">
+                <Input value={forwardForm.phone} onChangeText={(value) => onQuoteField("phone", value)} keyboardType="phone-pad" />
+              </Field>
+
+              {/* Check Address: validacion del backend. El formulario no se toca;
+                  solo la correccion sugerida, si el cliente la elige. */}
+              <View className="gap-2 rounded-lg border border-border bg-card p-3">
+                <Button
+                  variant="outline"
+                  loading={checkAddress.isPending}
+                  disabled={!forwardFieldsFilled || checkAddress.isPending || anyPending}
+                  onPress={() => checkAddress.mutate()}
+                >
+                  Check Address
+                </Button>
+                {checkAddress.isPending ? (
+                  <Text className="text-sm leading-5 text-muted-foreground">Validating address…</Text>
+                ) : addressValidated ? (
+                  <Notice tone="emerald">Address validated. The carrier recognises it.</Notice>
+                ) : addressCheck ? (
+                  <Notice tone="rose">{addressCheck.reason || "The carrier does not recognise this address. Correct it before forwarding."}</Notice>
+                ) : (
+                  <Text className="text-xs leading-4 text-muted-foreground">Fill in the address above, then check it with the carrier.</Text>
+                )}
+                {suggestedAddress ? (
+                  <View className="gap-2 rounded-lg border border-sky-200 bg-sky-50 p-3">
+                    <Text className="text-sm font-semibold text-sky-900">The carrier suggests</Text>
+                    <Text className="text-sm leading-5 text-sky-900">
+                      {[
+                        suggestedAddress.addressLine1,
+                        suggestedAddress.addressLine2,
+                        [suggestedAddress.city, [suggestedAddress.state, suggestedAddress.zip].filter(Boolean).join(" ")].filter(Boolean).join(", "),
+                      ]
+                        .filter(Boolean)
+                        .join("\n")}
+                    </Text>
+                    <Button variant="outline" size="sm" disabled={anyPending} onPress={useSuggestedAddress}>
+                      Use suggested address
+                    </Button>
+                  </View>
                 ) : null}
               </View>
-              <Button variant="outline" size="sm" loading={quoteRates.isPending} onPress={getRates}>
-                Get Rates
-              </Button>
-            </View>
 
-            {forwardRates.length ? (
+              <View className="gap-3">
+                {/* Las dos empiezan apagadas y solo las cambia el cliente: las
+                    tarifas son las de lo que tenga elegido. */}
+                <ToggleRow
+                  label="Add tracking"
+                  description="Show only shipping services that include tracking."
+                  value={forwardForm.trackingRequested}
+                  disabled={quoteRates.isPending}
+                  onValueChange={(value) => onQuoteField("trackingRequested", value)}
+                />
+                {insuranceAllowed ? (
+                  <>
+                    <ToggleRow
+                      label="Add insurance"
+                      description={
+                        "Adds insurance for the declared value ($" +
+                        INSURED_VALUE_MIN_USD +
+                        "–$" +
+                        INSURED_VALUE_MAX_USD.toLocaleString("en-US") +
+                        "). Only available with tracked services."
+                      }
+                      value={forwardForm.insuranceRequested}
+                      disabled={quoteRates.isPending}
+                      onValueChange={(value) => onQuoteField("insuranceRequested", value)}
+                    />
+                    {forwardForm.insuranceRequested ? (
+                      <Field
+                        label={
+                          "Declared value (USD, $" + INSURED_VALUE_MIN_USD + "–$" + INSURED_VALUE_MAX_USD.toLocaleString("en-US") + ")"
+                        }
+                      >
+                        <Input
+                          value={forwardForm.insuredValue}
+                          onChangeText={(value) => onQuoteField("insuredValue", value)}
+                          keyboardType="decimal-pad"
+                          placeholder="100.00"
+                        />
+                      </Field>
+                    ) : null}
+                  </>
+                ) : (
+                  // Paquetes y sobres grandes: el seguro adicional no se contrata. Se ve, pero no
+                  // se puede pedir, y no se dice que el valor declarado asegure nada.
+                  <ToggleRow
+                    label="Add insurance"
+                    description={insuranceUnavailableMessage(item?.type)}
+                    value={false}
+                    disabled
+                    onValueChange={() => {}}
+                  />
+                )}
+              </View>
+
+              {quoteEmpty ? (
+                // Ninguna tarifa con estas opciones: lo explica el backend y, si
+                // es porque todas llevan seguimiento, se ofrece encenderlo. Solo
+                // cambia la casilla; el cliente vuelve a pedir las tarifas.
+                <View className="gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3" accessibilityRole="alert">
+                  <Text className="text-sm font-medium text-amber-900">No rates for these options</Text>
+                  <Text className="text-xs leading-4 text-amber-900">{quoteEmpty.message}</Text>
+                  {quoteEmpty.canEnableTracking && !forwardForm.trackingRequested ? (
+                    <Button variant="outline" size="sm" disabled={anyPending} onPress={enableTracking}>
+                      Turn on Add Tracking
+                    </Button>
+                  ) : null}
+                </View>
+              ) : null}
+
+              <Notice tone="sky">
+                For shipments outside the United States, contact your center
+                {supportEmail ? " at " + supportEmail : ""}.
+              </Notice>
+            </>
+          ) : null}
+
+          {displayStep === "rates" ? (
+            <>
+              <CheckoutRecap lines={destinationLines(null, forwardForm)} />
+              <Text className="text-xs text-muted-foreground">
+                Each price is Shipping &amp; Handling for the address and options you chose. The total, with the Mail Forwarding Fee, is shown below.
+              </Text>
+              {ratesEnvironment === "sandbox" ? (
+                <Text className="text-xs font-medium text-amber-900">
+                  Test mode: these are sandbox rates. Any label created is a test label and will not ship.
+                </Text>
+              ) : null}
+
               <View className="gap-2">
                 {forwardRates.map((rate) => {
                   const isSelected = selectedRateId === rate.optionId;
@@ -1164,7 +1611,10 @@ function ActionsCard({ item, mailItemId, availableActions, scanNotice, supportEm
                   return (
                     <Pressable
                       key={rate.optionId}
-                      onPress={() => setSelectedRateId(rate.optionId)}
+                      onPress={() => (selectRate.isPending ? null : setSelectedRateId(rate.optionId))}
+                      disabled={selectRate.isPending}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: isSelected, disabled: selectRate.isPending }}
                       className={
                         isSelected
                           ? "flex-row items-center justify-between gap-3 rounded-lg border-2 border-primary bg-card p-3"
@@ -1176,77 +1626,77 @@ function ActionsCard({ item, mailItemId, availableActions, scanNotice, supportEm
                           {rate.carrierName || rate.carrier} · {rate.serviceName || rate.serviceId}
                         </Text>
                         <Text className="text-xs text-muted-foreground">
-                          {rate.estimatedDeliveryDays == null
-                            ? "Delivery estimate unavailable"
-                            : rate.estimatedDeliveryDays + " day(s)"}
+                          {rate.estimatedDeliveryDays == null ? "Delivery estimate unavailable" : rate.estimatedDeliveryDays + " day(s)"}
                         </Text>
                         {/* Solo lo que la tarifa trae: trackingIncluded y el
                             servicio Ins con su valor (lib/forwarding-options). */}
                         {rateExtras(rate, formatMoneyFromCents).length ? (
-                          <Text className="mt-1 text-xs text-muted-foreground">
-                            {rateExtras(rate, formatMoneyFromCents).join(" · ")}
-                          </Text>
+                          <Text className="mt-1 text-xs text-muted-foreground">{rateExtras(rate, formatMoneyFromCents).join(" · ")}</Text>
                         ) : null}
                       </View>
-                      <Text className="font-semibold text-foreground">
-                        {formatMoneyFromCents(rate.totalAmount?.amount)}
-                      </Text>
+                      <Text className="font-semibold text-foreground">{formatMoneyFromCents(rate.totalAmount?.amount)}</Text>
                     </Pressable>
                   );
                 })}
+              </View>
 
-                {/* El total de la tarifa elegida, siempre (no solo con recargo):
-                    Shipping & Handling (la tarifa, que ya trae la gestion
-                    dentro), Mail Forwarding Fee y Total. Ver un precio y pagar
-                    otro es lo que no puede pasar (lib/price-display). */}
-                {selectedRate ? (
-                  <View className="gap-1 rounded-lg border border-border bg-card p-3" accessibilityLabel="Price summary">
-                    {chargeRows(chargeFromRate(selectedRate, immediateFeeCents)).map((row) => (
-                      <View
-                        key={row.label}
-                        className={
-                          row.strong
-                            ? "mt-1 flex-row items-center justify-between gap-3 border-t border-border pt-2"
-                            : "flex-row items-center justify-between gap-3"
-                        }
-                      >
-                        <Text className={row.strong ? "text-sm font-medium text-foreground" : "text-sm text-muted-foreground"}>
-                          {row.label}
-                        </Text>
-                        <Text className={row.strong ? "text-base font-semibold text-foreground" : "text-sm text-foreground"}>
-                          {row.cents != null ? formatMoneyFromCents(row.cents) : "Pending"}
-                        </Text>
-                      </View>
-                    ))}
-                  </View>
-                ) : null}
+              {/* El total de la tarifa elegida: Shipping & Handling (la tarifa,
+                  que ya trae la gestion dentro), Mail Forwarding Fee y Total,
+                  los dos de la misma respuesta del backend (lib/price-display). */}
+              {selectedRate ? (
+                <View className="gap-1 rounded-lg border border-border bg-card p-3" accessibilityLabel="Price summary">
+                  {chargeRows(chargeFromRate(selectedRate, immediateFeeCents)).map((row) => (
+                    <View
+                      key={row.label}
+                      className={
+                        row.strong
+                          ? "mt-1 flex-row items-center justify-between gap-3 border-t border-border pt-2"
+                          : "flex-row items-center justify-between gap-3"
+                      }
+                    >
+                      <Text className={row.strong ? "text-sm font-medium text-foreground" : "text-sm text-muted-foreground"}>{row.label}</Text>
+                      <Text className={row.strong ? "text-base font-semibold text-foreground" : "text-sm text-foreground"}>
+                        {row.cents != null ? formatMoneyFromCents(row.cents) : "Pending"}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              ) : null}
+              <Text className="text-xs leading-4 text-muted-foreground">
+                Continue creates your forwarding request with this rate. Nothing is charged until you confirm the payment in the next step.
+              </Text>
+            </>
+          ) : null}
 
-                <Button loading={selectRate.isPending} disabled={!selectedRateId} onPress={continueWithRate}>
-                  Continue with selected rate
+          {displayStep === "pay" ? (
+            checkoutRequest ? (
+              <>
+                <CheckoutRecap
+                  carrier={[checkoutRequest.forwardDetails?.quotedCarrier, checkoutRequest.forwardDetails?.quotedService].filter(Boolean).join(" · ")}
+                  lines={destinationLines(checkoutRequest.forwardDetails, forwardForm)}
+                />
+                <ForwardCheckoutPayment
+                  request={checkoutRequest}
+                  mailItemId={mailItemId}
+                  quoteCharge={checkoutQuoteCharge}
+                  onRefresh={onRefresh}
+                />
+                <Text className="text-xs leading-4 text-muted-foreground">
+                  If you close this window, your request is kept and you can finish the payment from the item details.
+                </Text>
+              </>
+            ) : (
+              // La solicitud aun no llego en la pieza: se vuelve a pedir (solo GET).
+              <View className="gap-2">
+                <Skeleton className="h-40 w-full" />
+                <Button variant="outline" disabled={anyMutating} onPress={() => onRefresh?.()}>
+                  Reload
                 </Button>
               </View>
-            ) : quoteEmpty ? (
-              // Ninguna tarifa con estas opciones: lo explica el backend y, si
-              // es porque todas llevan seguimiento, se ofrece encenderlo. Solo
-              // cambia la casilla; el cliente vuelve a pedir las tarifas.
-              <View className="gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3" accessibilityRole="alert">
-                <Text className="text-sm font-medium text-amber-900">No rates for these options</Text>
-                <Text className="text-xs leading-4 text-amber-900">{quoteEmpty.message}</Text>
-                {quoteEmpty.canEnableTracking && !forwardForm.trackingRequested ? (
-                  <Button variant="outline" size="sm" disabled={anyPending} onPress={enableTracking}>
-                    Turn on Add Tracking
-                  </Button>
-                ) : null}
-              </View>
-            ) : (
-              <Text className="text-xs text-muted-foreground">No rates loaded yet.</Text>
-            )}
-          </View>
+            )
+          ) : null}
 
-          <Notice tone="sky">
-            For shipments outside the United States, contact your center
-            {supportEmail ? " at " + supportEmail : ""}.
-          </Notice>
+          {displayStep === "done" && checkoutRequest ? <CheckoutResult request={checkoutRequest} /> : null}
         </Modal>
 
         {/* Cartas y sobres grandes: el cliente no cotiza ni paga; pide el
@@ -1263,6 +1713,7 @@ function ActionsCard({ item, mailItemId, availableActions, scanNotice, supportEm
             onQuoteRequired={(prefill) => {
               setLetterForwardOpen(false);
               clearRates();
+              setForwardStep("details");
               setForwardForm((current) => ({ ...current, ...prefill }));
               setForwardOpen(true);
             }}

@@ -13,16 +13,19 @@ import {
   describeConsent,
   grantConsentBody,
   REVOKE_CONSENT_BODY,
+  STAFF_CHARGE_PAYMENT_STATUSES,
   staffChargeDecision,
 } from "@/lib/auto-charge-consent";
 import { FORWARD_PAYMENT_ZOHO_HOSTED } from "@/lib/capabilities";
 import { isStaffPreparedForward } from "@/lib/forward-form";
+import { decisionFromPaymentAction, readPaymentAction } from "@/lib/payment-action";
 
 /**
  * Si un reenvio pendiente de pago lo cobra el centro (lib/auto-charge-consent,
  * staffChargeDecision) o sigue el pago manual.
  *
- * Solo consulta algo para cartas y sobres grandes con Zoho en READY_FOR_PAYMENT:
+ * Solo consulta algo para cartas y sobres grandes con Zoho en READY_FOR_PAYMENT,
+ * PAYMENT_PENDING o FAILED (STAFF_CHARGE_PAYMENT_STATUSES):
  * la autorizacion y el Mail Forwarding Fee (immediate-preview, la misma cache
  * que la hoja de reenvio). PACKAGE y Stripe (The Worx) no piden nada y quedan
  * en "manual".
@@ -33,8 +36,12 @@ import { isStaffPreparedForward } from "@/lib/forward-form";
  */
 export function useStaffChargeDecision({ request, itemType, paymentMode }) {
   const details = request?.forwardDetails || null;
-  const staffPrepared = isStaffPreparedForward(itemType);
-  const relevant = Boolean(details) && staffPrepared && paymentMode === FORWARD_PAYMENT_ZOHO_HOSTED && details.paymentStatus === "READY_FOR_PAYMENT";
+  // Contrato v2: con paymentAction lo decide el backend (sin consultas ni comparaciones aqui).
+  const backendAction = readPaymentAction(request?.paymentAction);
+  const staffPrepared = backendAction?.flow ? backendAction.flow === "STAFF_PREPARED" : isStaffPreparedForward(itemType);
+  const relevant =
+    !backendAction &&
+    Boolean(details) && staffPrepared && paymentMode === FORWARD_PAYMENT_ZOHO_HOSTED && STAFF_CHARGE_PAYMENT_STATUSES.includes(details.paymentStatus);
 
   const autoCharge = useAutoChargeConsent({ enabled: relevant });
   const active = relevant && autoCharge.enabled;
@@ -42,9 +49,11 @@ export function useStaffChargeDecision({ request, itemType, paymentMode }) {
   const feeQuery = useQuery({
     queryKey: ["client-forward-immediate-preview"],
     queryFn: async () => (await api.get("/client/forwarding/immediate-preview")).data,
-    enabled: active && autoCharge.consent.valid,
+    // Con el total del backend (paymentBreakdown) no hace falta el fee aparte.
+    enabled: active && autoCharge.consent.valid && !(Number(request?.paymentBreakdown?.totalCents) > 0),
   });
 
+  if (backendAction) return { staffPrepared, loading: false, decision: decisionFromPaymentAction(backendAction, request?.paymentBreakdown) };
   if (!active) return { staffPrepared, loading: false, decision: { mode: "manual", reason: relevant ? "NOT_OFFERED" : "NOT_RELEVANT" } };
   if (autoCharge.query.isLoading) return { staffPrepared, loading: true, decision: null };
   if (!autoCharge.consent.valid) return { staffPrepared, loading: false, decision: { mode: "manual", reason: "NOT_AUTHORIZED" } };
@@ -54,7 +63,13 @@ export function useStaffChargeDecision({ request, itemType, paymentMode }) {
   return {
     staffPrepared,
     loading: false,
-    decision: staffChargeDecision({ itemType, details, consent: autoCharge.consent, feeCents: typeof feeCents === "number" ? feeCents : null }),
+    decision: staffChargeDecision({
+      itemType,
+      details,
+      consent: autoCharge.consent,
+      feeCents: typeof feeCents === "number" ? feeCents : null,
+      breakdown: request?.paymentBreakdown || null,
+    }),
   };
 }
 

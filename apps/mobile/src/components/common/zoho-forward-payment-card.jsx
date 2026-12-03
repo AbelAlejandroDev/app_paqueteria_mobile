@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useState } from "react";
 import { Alert, Text, View } from "react-native";
 import * as WebBrowser from "expo-web-browser";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -22,7 +22,7 @@ import { BILLING_PAYMENT_QUERY_KEY, billingPaymentQueryOptions } from "@/lib/use
 import { usePaymentStatus } from "@/lib/use-payment-status";
 import { ZOHO_ADD_PAYMENT_METHOD_PATH, ZOHO_UPDATE_CARD_PATH, zohoBillingErrorMessage, zohoPageUrl } from "@/lib/zoho-billing";
 import { interpretPrepareResponse, isPaymentLinkExpired, REVIEW_BODY, SAVED_CARD_BODY } from "@/lib/zoho-forward-payment";
-import { chargeRows } from "@/lib/price-display";
+import { checkoutBreakdown, confirmPayLabel, exactChargeConsent, offerSecurePage, savedCardSummary } from "@/lib/forward-checkout";
 import { COLLECT_PENDING_REASONS } from "@/lib/auto-charge-consent";
 import { Button } from "@/components/ui/button";
 import { Notice } from "@/components/ui/modal";
@@ -42,9 +42,13 @@ function Line({ label, value, strong }) {
  * lib/forward-payment y lib/use-payment-status).
  *
  * Pasos, todos por decision del cliente:
- *   1. "Review payment": POST prepare-payment {} (emite la factura en Zoho) y
- *      enseña el desglose. Nada se llama al abrir la pieza.
- *   2. "Pay with saved card": prepare-payment { useSavedCard: true }.
+ *   1. "Review & Pay": POST prepare-payment {} (emite la factura en Zoho) y
+ *      enseña el desglose. Nada se llama al abrir la pieza. En el checkout del
+ *      modal (`checkout`) no hace falta: el desglose ya lo da el backend en la
+ *      solicitud (`paymentBreakdown`) y se ensena sin llamar a nada.
+ *   2. "Confirm & Pay $X": prepare-payment { useSavedCard: true } (el backend
+ *      emite la factura y cobra la tarjeta guardada en la misma llamada), con
+ *      el importe exacto, la tarjeta guardada y el consentimiento a la vista.
  *      autoCharge.reason decide que ofrecer si no cobro.
  *   3. "Pay on the secure page": abre paymentUrl (si caduco, otra revision
  *      primero). Al volver, payment-status cada >= 15 s, unas pocas veces, y
@@ -66,7 +70,17 @@ function Line({ label, value, strong }) {
  *   - prepare-payment con `paymentUrl: null` y COLLECT_IN_PROGRESS /
  *     COLLECT_UNCONFIRMED (kind "collect-pending"): igual que `processing`.
  */
-export default function ZohoForwardPaymentCard({ request, capabilities, onRefresh, processing = false, declinedByCenter = false }) {
+export default function ZohoForwardPaymentCard({
+  request,
+  capabilities,
+  onRefresh,
+  processing = false,
+  declinedByCenter = false,
+  checkout = false,
+  quoteCharge = null,
+  // false cuando el backend no deja pagar (paymentAction): solo consultar el estado.
+  payAllowed = true,
+}) {
   const queryClient = useQueryClient();
   const { user } = useAuth();
   const scope = sessionScope(user);
@@ -89,9 +103,13 @@ export default function ZohoForwardPaymentCard({ request, capabilities, onRefres
   const zohoActions = zohoBillingActions(capabilities);
   const allowSavedCard = savedCardAllowed(capabilities) && !noSavedCard && nowMs >= savedCardBlockedUntil;
 
-  // Tarjeta guardada (last4) solo una vez en revision: billing/payment lee Zoho.
-  const billingQuery = useQuery(billingPaymentQueryOptions(scope, { enabled: Boolean(invoice) }));
-  const card = billingQuery.data?.zoho?.cards?.[0] || null;
+  // Tarjeta guardada (last4) solo en revision: billing/payment lee Zoho.
+  const billingQuery = useQuery(billingPaymentQueryOptions(scope, { enabled: Boolean(invoice) || checkout }));
+  const card = savedCardSummary(billingQuery.data);
+  // Cuenta demo de App Review: lo dice el backend (capacidades o la propia revision).
+  const demo = capabilities?.demo?.active === true || invoice?.demo === true || card?.demo === true;
+  // billing/payment leido y sin ninguna tarjeta: la tarjeta guardada no se ofrece.
+  const noCardOnFile = billingQuery.isSuccess && !card;
 
   const refreshAfterPayment = useCallback(async () => {
     notifyCapabilitiesStale("payment");
@@ -139,6 +157,15 @@ export default function ZohoForwardPaymentCard({ request, capabilities, onRefres
     if (outcome.kind === "paid") {
       setNotice({ tone: "emerald", text: "This shipment is already paid." });
       refreshAfterPayment();
+      return;
+    }
+    if (outcome.kind === "charged-by-center") {
+      // 409 FORWARDING_CHARGED_BY_CENTER: no se cobro nada; lo cobra el centro.
+      // Se refresca la solicitud y su paymentAction quita los botones de pago.
+      setInvoice(null);
+      setNotice({ tone: "sky", text: outcome.message });
+      queryClient.invalidateQueries({ queryKey: ["client-mail-items"] });
+      onRefresh?.();
       return;
     }
     if (outcome.kind === "reprice" && outcome.currentAmount === null) {
@@ -231,6 +258,8 @@ export default function ZohoForwardPaymentCard({ request, capabilities, onRefres
       if (outcome?.reason === "DECLINED") {
         setDeclined(true);
         queryClient.invalidateQueries({ queryKey: ["client-mail-items"] });
+        // El estado de la tarjeta (declined) lo da billing/payment.
+        queryClient.invalidateQueries({ queryKey: [BILLING_PAYMENT_QUERY_KEY] });
       }
       if (outcome?.holdMs) {
         setSavedCardBlockedUntil(Date.now() + outcome.holdMs);
@@ -281,11 +310,24 @@ export default function ZohoForwardPaymentCard({ request, capabilities, onRefres
 
   const openZohoPage = useMutation({
     mutationFn: async (path) => {
-      const url = zohoPageUrl((await api.post(path)).data);
+      const data = (await api.post(path)).data;
+      // Cuenta demo: el backend actualiza la tarjeta demo sin pagina (url null).
+      if (data?.demo === true && data?.simulated === true) return { demo: true, paymentMethod: data.paymentMethod || null };
+      const url = zohoPageUrl(data);
       if (!url) throw new Error("INVALID_PAYMENT_URL");
       await WebBrowser.openBrowserAsync(url);
+      return { demo: false };
     },
-    onSuccess: () => {
+    onSuccess: (result) => {
+      if (result?.demo) {
+        const pm = result.paymentMethod;
+        setNotice({
+          tone: "emerald",
+          text: "Demo card updated" + (pm?.last4 ? " (" + (pm.brand ? pm.brand + " " : "") + "ending in " + pm.last4 + ")" : "") + ". Nothing was charged.",
+        });
+        queryClient.invalidateQueries({ queryKey: ["client-mail-items"] });
+        onRefresh?.();
+      }
       // La tarjeta pudo cambiar: se relee, y la siguiente revision la usa.
       setNoSavedCard(false);
       setDeclined(false);
@@ -305,8 +347,13 @@ export default function ZohoForwardPaymentCard({ request, capabilities, onRefres
   };
 
   const reading = status.reading;
-  const breakdown = invoice?.breakdown;
-  const totalLabel = useMemo(() => (breakdown?.total != null ? formatMoneyFromCents(breakdown.total) : null), [breakdown]);
+  // Desglose: paymentBreakdown del backend; si la factura trae otro total, manda la factura.
+  const summary = checkoutBreakdown({ request, invoice: invoice?.breakdown || null, quoteCharge, formatMoney: formatMoneyFromCents });
+  const payLabel = confirmPayLabel(summary.totalCents, formatMoneyFromCents);
+  const consentText = exactChargeConsent(summary.totalCents, formatMoneyFromCents, card?.label || null);
+  const canConfirmSavedCard = allowSavedCard && !noCardOnFile && summary.totalCents !== null;
+  // La pagina segura queda como alternativa; en demo solo si no hay otra salida.
+  const showSecurePage = offerSecurePage({ demo, savedCardAllowed: canConfirmSavedCard });
 
   if (reading?.state === "paid") {
     return (
@@ -316,7 +363,7 @@ export default function ZohoForwardPaymentCard({ request, capabilities, onRefres
     );
   }
 
-  const blocked = quoteBlocked || collectPending || ["review", "cancelled", "refunded"].includes(reading?.state);
+  const blocked = !payAllowed || quoteBlocked || collectPending || ["review", "cancelled", "refunded"].includes(reading?.state);
 
   return (
     <View className="mt-2 gap-2">
@@ -341,12 +388,12 @@ export default function ZohoForwardPaymentCard({ request, capabilities, onRefres
         </View>
       ) : null}
 
-      {blocked ? null : !invoice ? (
+      {blocked ? null : !invoice && !checkout ? (
         <>
           <Button loading={review.isPending || confirmReprice.isPending} disabled={busy || status.waiting} onPress={() => guardedPayment(review)}>
-            {declinedByCenter ? "Pay in the app" : "Review payment"}
+            {declinedByCenter ? "Pay in the app" : "Review & Pay"}
           </Button>
-          <Text className="font-brand text-[12px] leading-4 text-ink/60">You will see the total before anything is charged.</Text>
+          <Text className="font-brand text-[12px] leading-4 text-ink/60">You will see the exact total before anything is charged.</Text>
           {/* Rechazada en el cobro del centro: la otra salida es cambiar la tarjeta. */}
           {declinedByCenter && declined && zohoActions.updateCard ? (
             <Button variant="outline" disabled={busy} onPress={() => guarded(openZohoPage, ZOHO_UPDATE_CARD_PATH)}>
@@ -355,45 +402,70 @@ export default function ZohoForwardPaymentCard({ request, capabilities, onRefres
           ) : null}
         </>
       ) : (
-        <View className="gap-2 rounded-lg border border-border bg-background p-3">
-          {/* Tres lineas (lib/price-display): la gestion interna va dentro de
+        <View className="gap-2 rounded-lg border border-border bg-background p-3" accessibilityLabel="Review and pay">
+          {/* Desglose del backend (lib/forward-checkout): paymentBreakdown, o la
+              factura si su total es otro. La gestion interna va dentro de
               Shipping & Handling y nunca se ensena sola. */}
-          {chargeRows(breakdown).map((row) => (
+          {summary.rows.map((row) => (
             <Line
               key={row.label}
               label={row.label}
-              value={row.cents != null ? formatMoneyFromCents(row.cents) : "Pending"}
+              value={row.text || (row.cents != null ? formatMoneyFromCents(row.cents) : "Pending")}
               strong={row.strong}
             />
           ))}
-          <Line label="Invoice" value={breakdown.invoiceNumber} />
+          <Line label="Invoice" value={invoice?.breakdown?.invoiceNumber || null} />
+          {summary.changed ? (
+            <Notice tone="amber">The total was updated by your center. This is the amount that will be charged.</Notice>
+          ) : null}
 
-          <Text className="font-brand text-[12px] leading-4 text-ink/60">
-            By paying you approve this amount. The label is created only after the payment is confirmed.
-          </Text>
+          {/* Metodo de pago guardado (GET /client/billing/payment). */}
+          {card ? (
+            <View className="mt-1 gap-1 rounded-md border border-border bg-card p-2.5">
+              <Line label="Payment method" value={card.label} />
+              {card.declined ? <Notice tone="rose">This card was declined. Update it before paying.</Notice> : null}
+            </View>
+          ) : billingQuery.isLoading ? (
+            <Text className="font-brand text-[12px] leading-4 text-ink/60">Loading your saved payment method…</Text>
+          ) : null}
 
-          {allowSavedCard ? (
-            <Button loading={payWithSavedCard.isPending} disabled={busy || status.waiting} onPress={() => guardedPayment(payWithSavedCard)}>
-              {"Pay " + (totalLabel || "") + " with saved card" + (card?.last4 ? " •••• " + card.last4 : "")}
+          {canConfirmSavedCard && consentText ? (
+            <Text className="font-brand text-[12px] leading-4 text-ink/70">{consentText}</Text>
+          ) : (
+            <Text className="font-brand text-[12px] leading-4 text-ink/60">
+              By paying you approve this amount. The label is created only after the payment is confirmed.
+            </Text>
+          )}
+
+          {canConfirmSavedCard ? (
+            <Button
+              loading={payWithSavedCard.isPending}
+              disabled={busy || status.waiting || card?.declined === true}
+              onPress={() => guardedPayment(payWithSavedCard)}
+              accessibilityLabel={payLabel}
+            >
+              {payLabel}
             </Button>
           ) : null}
-          <Button
-            variant={allowSavedCard ? "outline" : "default"}
-            loading={openSecurePage.isPending}
-            disabled={busy || status.waiting}
-            onPress={() => guardedPayment(openSecurePage)}
-          >
-            Pay on the secure page
-          </Button>
+          {showSecurePage ? (
+            <Button
+              variant={canConfirmSavedCard ? "outline" : "default"}
+              loading={openSecurePage.isPending}
+              disabled={busy || status.waiting}
+              onPress={() => guardedPayment(openSecurePage)}
+            >
+              {canConfirmSavedCard ? "Pay on the secure page" : payLabel.replace("Confirm & Pay", "Pay") + " on the secure page"}
+            </Button>
+          ) : null}
 
           {noSavedCard && zohoActions.addPaymentMethod ? (
             <Button variant="outline" disabled={busy} onPress={() => guarded(openZohoPage, ZOHO_ADD_PAYMENT_METHOD_PATH)}>
               Add a payment method
             </Button>
           ) : null}
-          {declined && zohoActions.updateCard ? (
+          {(declined || card?.declined) && zohoActions.updateCard ? (
             <Button variant="outline" disabled={busy} onPress={() => guarded(openZohoPage, ZOHO_UPDATE_CARD_PATH)}>
-              Update your card
+              {demo ? "Update demo payment method" : "Update your card"}
             </Button>
           ) : null}
         </View>
